@@ -1,18 +1,20 @@
+#[cfg(unix)]
+use std::time::Instant;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{Result, YarnError};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
-const TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(1);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A local YARN cluster managed by the Java `MiniYARNCluster` test harness.
@@ -41,7 +43,7 @@ impl MiniYarn {
                 "--errors",
             ])
             .env("YARN_NATIVE_TEST_DIR", work_dir.path())
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
 
@@ -138,15 +140,6 @@ impl MiniYarn {
             }
         };
 
-        if process.stdin.is_none() {
-            terminate_process_tree(&mut process);
-            let _ = process.wait();
-            let _ = stdout_thread.join();
-            return Err(YarnError::OperationFailed(
-                "MiniYARNCluster process did not expose stdin".to_owned(),
-            ));
-        }
-
         Ok(Self {
             resource_manager_address,
             process,
@@ -163,13 +156,7 @@ impl MiniYarn {
 
 impl Drop for MiniYarn {
     fn drop(&mut self) {
-        if let Some(mut stdin) = self.process.stdin.take() {
-            let _ = stdin.write_all(b"\n");
-        }
-
-        if !wait_for_child_exit(&mut self.process, SHUTDOWN_TIMEOUT) {
-            terminate_process_tree(&mut self.process);
-        }
+        terminate_process_tree(&mut self.process);
         let _ = self.process.wait();
 
         if let Some(stdout_thread) = self.stdout_thread.take() {
@@ -178,16 +165,22 @@ impl Drop for MiniYarn {
     }
 }
 
-fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
+#[cfg(unix)]
+fn wait_for_process_group_exit(
+    child: &mut Child,
+    process_group: libc::pid_t,
+    timeout: Duration,
+) -> bool {
     let start = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("Failed to check MiniYARNCluster process status: {error}");
-                return false;
-            }
+        if let Err(error) = child.try_wait() {
+            eprintln!("Failed to check MiniYARN process status: {error}");
+        }
+
+        // Maven exits before its Java child has finished running shutdown hooks,
+        // so check the whole process group instead of only the Maven process.
+        if !process_group_exists(process_group) {
+            return true;
         }
 
         if start.elapsed() >= timeout {
@@ -199,20 +192,30 @@ fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
 
 #[cfg(unix)]
 fn terminate_process_tree(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-
     let process_group = child.id() as libc::pid_t;
     signal_process_group(process_group, libc::SIGTERM);
-    if !wait_for_child_exit(child, TERMINATION_GRACE_PERIOD) {
+    if !wait_for_process_group_exit(child, process_group, SHUTDOWN_TIMEOUT) {
         signal_process_group(process_group, libc::SIGKILL);
     }
 }
 
 #[cfg(unix)]
+fn process_group_exists(process_group: libc::pid_t) -> bool {
+    if unsafe { libc::kill(-process_group, 0) } == 0 {
+        return true;
+    }
+
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => false,
+        Some(libc::EPERM) => true,
+        _ => true,
+    }
+}
+
+#[cfg(unix)]
 fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) {
-    // SAFETY: the Maven child was started in a process group with its PID.
+    // SAFETY: process_group is the process group ID assigned to the Maven
+    // child in new; a negative PID targets only that group.
     if unsafe { libc::kill(-process_group, signal) } == -1 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {

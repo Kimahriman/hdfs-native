@@ -1,7 +1,6 @@
 package main;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
@@ -39,7 +38,8 @@ public final class Main {
 
             System.out.println("READY\t" + address);
             System.out.flush();
-            new BufferedReader(new InputStreamReader(System.in)).readLine();
+            // SIGTERM triggers the JVM shutdown hook above, which stops the cluster.
+            new CountDownLatch(1).await();
         } finally {
             stopCluster.run();
         }
