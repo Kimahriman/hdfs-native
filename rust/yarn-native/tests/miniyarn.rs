@@ -5,14 +5,14 @@ use std::{collections::HashMap, sync::Arc};
 use prost::Message;
 use tokio::runtime::Handle;
 use yarn_native::{
-    config::{Configuration, RM_ADDRESS},
+    config::{Configuration, RM_HA_ENABLED, RM_HA_IDS},
     miniyarn::MiniYarn,
     proto::yarn::{GetClusterMetricsRequestProto, GetClusterMetricsResponseProto},
     proxy::{RpcProtocol, YarnProxy},
 };
 
 #[test]
-fn mini_yarn_resource_manager_rpc_round_trip() {
+fn mini_yarn_resource_manager_proxy_fails_over_between_endpoints() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -24,17 +24,25 @@ fn mini_yarn_resource_manager_rpc_round_trip() {
         let config = Arc::new(
             Configuration::new(
                 Some(conf_dir.path().to_string_lossy().into_owned()),
-                Some(HashMap::from([(
-                    RM_ADDRESS.to_owned(),
-                    cluster.resource_manager_address().to_owned(),
-                )])),
+                Some(HashMap::from([
+                    (RM_HA_ENABLED.to_owned(), "true".to_owned()),
+                    (RM_HA_IDS.to_owned(), "rm0,rm1".to_owned()),
+                    (
+                        "yarn.resourcemanager.address.rm0".to_owned(),
+                        "127.0.0.1:0".to_owned(),
+                    ),
+                    (
+                        "yarn.resourcemanager.address.rm1".to_owned(),
+                        cluster.resource_manager_address().to_owned(),
+                    ),
+                ])),
             )
             .expect("failed to create YARN configuration"),
         );
 
         let proxy = YarnProxy::new(
             config,
-            RpcProtocol::application_client(cluster.resource_manager_address()),
+            RpcProtocol::application_client_auto(),
             None,
             None,
             Handle::current(),

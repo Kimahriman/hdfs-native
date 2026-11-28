@@ -10,11 +10,13 @@ use hadoop_native::rpc::{RpcConnection, RpcConnectionOptions};
 use hadoop_native::security::ClientAuth;
 use hadoop_native::{HadoopError, Result};
 use log::warn;
+use rand::RngExt;
 use tokio::runtime::Handle;
 
 use crate::config::Configuration;
 
 const STANDBY_EXCEPTION: &str = "org.apache.hadoop.ipc.StandbyException";
+const RETRIABLE_EXCEPTION: &str = "org.apache.hadoop.ipc.RetriableException";
 const SASL_EXCEPTION: &str = "javax.security.sasl.SaslException";
 const GSS_EXCEPTION: &str = "org.ietf.jgss.GSSException";
 const ACCESS_CONTROL_EXCEPTION: &str = "org.apache.hadoop.security.AccessControlException";
@@ -65,6 +67,14 @@ impl RpcProtocol {
             RM_DELEGATION_TOKEN_KIND,
             token_service,
         )
+    }
+
+    /// ResourceManager client protocol settings with the token service derived from the RM
+    /// endpoints and `hadoop.security.token.service.use_ip` in the configuration.
+    ///
+    /// Use with [`YarnProxy::new`] or [`YarnProxy::with_addresses`].
+    pub fn application_client_auto() -> Self {
+        Self::application_client("")
     }
 }
 
@@ -232,7 +242,16 @@ impl YarnProxy {
             ));
         }
 
-        let connections = addresses
+        let rpc_protocol = if rpc_protocol.token_service.is_empty() {
+            RpcProtocol {
+                token_service: config.rm_token_service(&addresses),
+                ..rpc_protocol
+            }
+        } else {
+            rpc_protocol
+        };
+
+        let connections: Vec<ProxyConnection> = addresses
             .into_iter()
             .map(|address| {
                 ProxyConnection::new(
@@ -246,10 +265,14 @@ impl YarnProxy {
             })
             .collect();
 
+        let failover_max_attempts = config
+            .failover_max_attempts()
+            .max(connections.len().saturating_sub(1).min(u32::MAX as usize) as u32);
+
         Ok(Self {
             connections,
             current_active: AtomicUsize::new(0),
-            failover_max_attempts: config.failover_max_attempts(),
+            failover_max_attempts,
             failover_sleep_base_ms: config.failover_sleep_base_ms(),
             failover_sleep_max_ms: config.failover_sleep_max_ms(),
         })
@@ -304,7 +327,7 @@ impl YarnProxy {
 }
 
 fn is_retriable(exception: &str) -> bool {
-    exception == STANDBY_EXCEPTION
+    matches!(exception, STANDBY_EXCEPTION | RETRIABLE_EXCEPTION)
 }
 
 fn is_retriable_error(error: &HadoopError) -> bool {
@@ -367,17 +390,22 @@ fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
 
 fn exponential_failover_sleep(base_ms: u64, max_ms: u64, round: u32) -> Duration {
     let factor = 1u64 << round.min(32);
-    Duration::from_millis(base_ms.saturating_mul(factor).min(max_ms))
+    let uncapped = base_ms.saturating_mul(factor);
+    let jittered = (uncapped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
+    Duration::from_millis(jittered.min(max_ms))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ProxyCallError, STANDBY_EXCEPTION, exponential_failover_sleep, is_authentication_error,
-        is_retriable_error, is_safe_write_failover_error,
+        ProxyCallError, RETRIABLE_EXCEPTION, RpcProtocol, STANDBY_EXCEPTION, YarnProxy,
+        exponential_failover_sleep, is_authentication_error, is_retriable_error,
+        is_safe_write_failover_error,
     };
+    use crate::config::Configuration;
     use hadoop_native::HadoopError;
-    use std::time::Duration;
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use tokio::runtime::Handle;
 
     #[test]
     fn standby_errors_are_retriable() {
@@ -388,6 +416,10 @@ mod tests {
         assert!(is_retriable_error(&HadoopError::FatalRPCError(
             STANDBY_EXCEPTION.to_owned(),
             "ResourceManager is standby".to_owned()
+        )));
+        assert!(is_retriable_error(&HadoopError::RPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "try again".to_owned()
         )));
         assert!(!is_retriable_error(&HadoopError::RPCError(
             "java.io.IOException".to_owned(),
@@ -416,6 +448,12 @@ mod tests {
         ));
         assert!(is_safe_write_failover_error(&standby));
 
+        let retriable = ProxyCallError::after_request(HadoopError::RPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "try again".to_owned(),
+        ));
+        assert!(is_safe_write_failover_error(&retriable));
+
         let connect_error = ProxyCallError::before_request(HadoopError::IOError(
             std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
         ));
@@ -429,17 +467,48 @@ mod tests {
 
     #[test]
     fn failover_backoff_scales_and_caps() {
-        assert_eq!(
-            exponential_failover_sleep(500, 15_000, 0),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            exponential_failover_sleep(500, 15_000, 1),
-            Duration::from_millis(1_000)
-        );
-        assert_eq!(
-            exponential_failover_sleep(500, 15_000, 10),
-            Duration::from_millis(15_000)
-        );
+        let initial = exponential_failover_sleep(500, 15_000, 0);
+        assert!((Duration::from_millis(250)..Duration::from_millis(750)).contains(&initial));
+
+        let next = exponential_failover_sleep(500, 15_000, 1);
+        assert!((Duration::from_millis(500)..Duration::from_millis(1_500)).contains(&next));
+
+        let capped = exponential_failover_sleep(500, 15_000, 10);
+        assert!(capped <= Duration::from_millis(15_000));
+    }
+
+    #[test]
+    fn failover_limit_includes_each_configured_endpoint() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let config = Arc::new(
+                Configuration::new(
+                    None,
+                    Some(HashMap::from([
+                        (
+                            "yarn.client.failover-max-attempts".to_owned(),
+                            "0".to_owned(),
+                        ),
+                        ("ipc.client.connect.timeout".to_owned(), "100".to_owned()),
+                    ])),
+                )
+                .unwrap(),
+            );
+            let proxy = YarnProxy::with_addresses(
+                vec!["rm0:8032".to_owned(), "rm1:8032".to_owned()],
+                config,
+                RpcProtocol::application_client("unused"),
+                None,
+                None,
+                Handle::current(),
+            )
+            .unwrap();
+
+            assert_eq!(proxy.failover_max_attempts, 1);
+        });
     }
 }
