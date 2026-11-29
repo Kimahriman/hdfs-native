@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -97,6 +98,25 @@ pub(crate) async fn fake_datanode(writes: Vec<Vec<u8>>, delay: Duration) -> hdfs
         }
     });
     datanode_id(port)
+}
+
+/// A fake DataNode that serves reads like [`fake_datanode`] and reports how many connections it
+/// has accepted.
+pub(crate) async fn counting_datanode(
+    writes: Vec<Vec<u8>>,
+) -> (hdfs::DatanodeIdProto, impl Fn() -> usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_read(socket, writes.clone(), Duration::ZERO));
+        }
+    });
+    (datanode_id(port), move || accepted.load(Ordering::SeqCst))
 }
 
 async fn serve_handshake(mut socket: TcpStream, writes: Vec<Vec<u8>>, delay: Duration) {

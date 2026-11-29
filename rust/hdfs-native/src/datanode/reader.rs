@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     HdfsError, Result,
     config::Configuration,
-    datanode::connection::{DATANODE_CACHE, DatanodeConnection, Op},
+    datanode::connection::{DatanodeConnection, Op},
     ec::EcSchema,
     encryption::codec::{FileCipher, FileCryptoCodec},
     namenode::protocol::NamenodeProtocol,
@@ -103,7 +103,7 @@ async fn connect_and_send(
 
     let mut remaining_attempts = 2;
     while remaining_attempts > 0 {
-        if let Some(mut conn) = DATANODE_CACHE.get(datanode_id, config) {
+        if let Some(mut conn) = protocol.datanode_connections().get(datanode_id, config) {
             conn.apply_socket_timeout(config, handle);
             let message = hdfs::OpReadBlockProto {
                 header: conn.build_header(block, Some(token.clone())),
@@ -339,7 +339,7 @@ impl ReplicatedBlockStream {
             return;
         };
         match listener.await.unwrap() {
-            Ok(conn) => DATANODE_CACHE.release(conn),
+            Ok(conn) => self.protocol.datanode_connections().release(conn),
             Err(e) => {
                 warn!(
                     "Failed to finish block {} after reading all data: {:?}",
@@ -760,10 +760,9 @@ mod test {
     use super::{DeadNodes, ReplicatedBlockStream};
     use crate::Result;
     use crate::config::Configuration;
-    use crate::datanode::connection::DATANODE_CACHE;
     use crate::datanode::fake_datanode::{
-        connect, encode_packet, fake_datanode, fake_namenode, socket_timeout_config,
-        stalling_datanode,
+        connect, counting_datanode, encode_packet, fake_datanode, fake_namenode,
+        socket_timeout_config, stalling_datanode,
     };
     use crate::namenode::protocol::NamenodeProtocol;
     use crate::namenode::proxy::NameServiceProxy;
@@ -879,9 +878,11 @@ mod test {
         let config = Arc::new(socket_timeout_config(200));
         let stalled = fake_datanode(vec![], Duration::ZERO).await;
         let healthy = fake_datanode(block_packets(), Duration::ZERO).await;
-        DATANODE_CACHE.release(connect(&stalled, &socket_timeout_config(0)).await);
         let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
         let protocol = namenode_protocol(&url, &config);
+        protocol
+            .datanode_connections()
+            .release(connect(&stalled, &socket_timeout_config(0)).await);
         let block = located_block(vec![stalled, healthy]);
 
         let data = read_block(&protocol, block, &config).await.unwrap();
@@ -910,15 +911,45 @@ mod test {
         let config = Arc::new(socket_timeout_config(200));
         let stalled = fake_datanode(vec![], Duration::ZERO).await;
         let healthy = fake_datanode(block_packets(), Duration::from_millis(150)).await;
+        let protocol = namenode_protocol("hdfs://127.0.0.1:1", &config);
         for datanode in [&stalled, &healthy] {
-            DATANODE_CACHE.release(connect(datanode, &config).await);
+            protocol
+                .datanode_connections()
+                .release(connect(datanode, &config).await);
         }
 
-        let protocol = namenode_protocol("hdfs://127.0.0.1:1", &config);
         let block = located_block(vec![stalled, healthy]);
 
         let data = read_block(&protocol, block, &config).await.unwrap();
 
         assert_eq!(data, b"abcdefghijkl");
+    }
+
+    #[tokio::test]
+    async fn clients_do_not_share_datanode_connections() {
+        let config = Arc::new(socket_timeout_config(0));
+        let (datanode, accepted) = counting_datanode(block_packets()).await;
+        let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
+        let first_client = namenode_protocol(&url, &config);
+        let second_client = namenode_protocol(&url, &config);
+        let block = located_block(vec![datanode]);
+
+        read_block(&first_client, block.clone(), &config)
+            .await
+            .unwrap();
+        assert_eq!(accepted(), 1);
+
+        // The first client's idle connection is not handed to the second client.
+        read_block(&second_client, block.clone(), &config)
+            .await
+            .unwrap();
+        assert_eq!(accepted(), 2);
+
+        // Each client still reuses its own idle connection.
+        read_block(&first_client, block.clone(), &config)
+            .await
+            .unwrap();
+        read_block(&second_client, block, &config).await.unwrap();
+        assert_eq!(accepted(), 2);
     }
 }
