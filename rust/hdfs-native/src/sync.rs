@@ -11,13 +11,12 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use hadoop_native::security::user::Token;
 use tokio::runtime::Runtime;
 
 use crate::acl::{AclEntry, AclStatus, FsAction};
 use crate::client::{self, ContentSummary, FileStatus, WriteOptions};
 use crate::file::{FileReader as AsyncFileReader, FileWriter as AsyncFileWriter};
-use crate::{Result, client::IORuntime};
+use crate::{Result, Token, client::IORuntime};
 
 fn io_error(error: crate::HdfsError) -> io::Error {
     io::Error::other(error)

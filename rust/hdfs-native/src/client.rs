@@ -376,11 +376,13 @@ impl ClientBuilder {
     /// Asynchronously create a [Client] instance. Configuration file reads and hostname
     /// resolution run on Tokio's blocking thread pool.
     pub async fn build_async(self) -> Result<Client> {
-        tokio::task::spawn_blocking(move || self.build())
-            .await
-            .map_err(|error| {
-                HdfsError::OperationFailed(format!("client build task failed: {error}"))
-            })?
+        match tokio::task::spawn_blocking(move || self.build()).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(HdfsError::OperationFailed(format!(
+                "client build task failed: {error}"
+            ))),
+        }
     }
 
     fn build_with_config(self, config: Configuration) -> Result<Client> {

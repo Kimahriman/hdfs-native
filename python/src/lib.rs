@@ -445,7 +445,9 @@ struct RawClient {
 impl RawClient {
     #[new]
     #[pyo3(signature = (url, config, config_dir, kerberos_principal=None, kerberos_keytab=None, kerberos_cache=None, user=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        py: Python<'_>,
         url: Option<&str>,
         config: Option<HashMap<String, String>>,
         config_dir: Option<&str>,
@@ -485,7 +487,10 @@ impl RawClient {
             builder = builder.with_kerberos_cache(cache);
         }
 
-        let inner = builder.build().map_err(PythonHdfsError::from)?;
+        // Building resolves NameNode addresses, which can block on DNS, so release the GIL
+        let inner = py
+            .detach(|| builder.build())
+            .map_err(PythonHdfsError::from)?;
 
         Ok(RawClient { inner })
     }
@@ -757,7 +762,9 @@ struct AsyncRawClient {
 impl AsyncRawClient {
     #[new]
     #[pyo3(signature = (url, config, config_dir, kerberos_principal=None, kerberos_keytab=None, kerberos_cache=None, user=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        py: Python<'_>,
         url: Option<&str>,
         config: Option<HashMap<String, String>>,
         config_dir: Option<&str>,
@@ -797,7 +804,10 @@ impl AsyncRawClient {
             builder = builder.with_kerberos_cache(cache);
         }
 
-        let inner = builder.build().map_err(PythonHdfsError::from)?;
+        // Building resolves NameNode addresses, which can block on DNS, so release the GIL
+        let inner = py
+            .detach(|| builder.build())
+            .map_err(PythonHdfsError::from)?;
 
         Ok(Self { inner })
     }
