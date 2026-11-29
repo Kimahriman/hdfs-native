@@ -302,7 +302,7 @@ impl Credentials {
 
     fn parse_writable(reader: &mut impl Buf) -> io::Result<Self> {
         let token_count = parse_length(reader)?;
-        let mut tokens = Vec::<Token>::with_capacity(token_count.min(1024));
+        let mut credentials = Self::new();
 
         for _ in 0..token_count {
             let alias = parse_vint_string(reader)?;
@@ -314,57 +314,52 @@ impl Credentials {
             let kind = parse_vint_string(reader)?;
             let service = parse_vint_string(reader)?;
 
-            tokens.push(Token {
+            credentials.add_token(
                 alias,
-                identifier,
-                password,
-                kind,
-                service,
-            })
+                Token {
+                    alias: String::new(),
+                    identifier,
+                    password,
+                    kind,
+                    service,
+                },
+            );
         }
 
         // Files written by older Hadoop versions may end after the tokens
-        let mut secret_keys = Vec::new();
         if reader.has_remaining() {
             let key_count = parse_length(reader)?;
-            secret_keys.reserve(key_count.min(1024));
             for _ in 0..key_count {
                 let alias = parse_vint_string(reader)?;
                 let key = parse_bytes(reader)?;
-                secret_keys.push((alias, key));
+                credentials.add_secret_key(alias, key);
             }
         }
 
-        Ok(Self {
-            tokens,
-            secret_keys,
-        })
+        Ok(credentials)
     }
 
     fn parse_protobuf(reader: impl Buf) -> io::Result<Self> {
         let storage = CredentialsProto::decode_length_delimited(reader)?;
 
-        let tokens: Vec<Token> = storage
-            .tokens
-            .into_iter()
-            .filter_map(|credential| {
-                credential.token.map(|token| Token {
-                    alias: credential.alias,
-                    ..Token::from(token)
-                })
-            })
-            .collect();
+        let mut credentials = Self::new();
+        for credential in storage.tokens.into_iter() {
+            if let Some(token) = credential.token {
+                credentials.add_token(
+                    credential.alias,
+                    Token {
+                        ..Token::from(token)
+                    },
+                );
+            }
+        }
 
-        let secret_keys = storage
-            .secrets
-            .into_iter()
-            .filter_map(|secret| secret.secret.map(|key| (secret.alias, key)))
-            .collect();
-
-        Ok(Self {
-            tokens,
-            secret_keys,
-        })
+        for secret in storage.secrets {
+            if let Some(key) = secret.secret {
+                credentials.add_secret_key(secret.alias, key);
+            }
+        }
+        Ok(credentials)
     }
 
     fn write_writable(&self, buf: &mut Vec<u8>) {

@@ -98,7 +98,7 @@ impl Configuration {
                 return resolved.to_string();
             }
         }
-        address.to_owned()
+        address.to_ascii_lowercase()
     }
 
     /// Whether Hadoop security is configured with a non-simple mechanism.

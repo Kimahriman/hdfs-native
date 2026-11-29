@@ -323,6 +323,16 @@ impl NameServiceProxy {
         &self.token_service
     }
 
+    pub(crate) fn matches_token_service(&self, service: &str) -> bool {
+        self.token_service == service
+            || self.proxy_connections.iter().any(|connection| {
+                connection
+                    .token_service_aliases
+                    .iter()
+                    .any(|alias| alias == service)
+            })
+    }
+
     fn is_retriable(exception: &str) -> bool {
         exception == STANDBY_EXCEPTION || exception == OBSERVER_RETRY_EXCEPTION
     }

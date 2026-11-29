@@ -96,6 +96,10 @@ impl NamenodeProtocol {
         self.proxy.token_service()
     }
 
+    pub(crate) fn matches_token_service(&self, service: &str) -> bool {
+        self.proxy.matches_token_service(service)
+    }
+
     pub(crate) async fn get_delegation_token(
         &self,
         renewer: &str,

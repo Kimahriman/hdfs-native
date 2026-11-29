@@ -1282,9 +1282,16 @@ impl Client {
 
     /// The protocol of the name service that issued `token`.
     fn namenode_protocol_for_token(&self, token: &Token) -> Result<&Arc<NamenodeProtocol>> {
+        const TOKEN_KIND: &str = "HDFS_DELEGATION_TOKEN";
+        if token.kind() != TOKEN_KIND {
+            return Err(HdfsError::InvalidArgument(format!(
+                "Expected an {TOKEN_KIND} token, got {}",
+                token.kind()
+            )));
+        }
         self.namenode_protocols()
             .into_iter()
-            .find(|protocol| protocol.token_service() == token.service())
+            .find(|protocol| protocol.matches_token_service(token.service()))
             .ok_or_else(|| {
                 HdfsError::InvalidArgument(format!(
                     "Token for service {} was not issued by a NameNode this client uses",
@@ -1305,17 +1312,9 @@ impl Client {
     pub async fn get_delegation_tokens(&self, renewer: &str) -> Result<Vec<Token>> {
         let mut tokens = Vec::new();
         for protocol in self.namenode_protocols() {
-            let token = protocol
-                .get_delegation_token(renewer)
-                .await?
-                .token
-                .ok_or_else(|| {
-                    HdfsError::OperationFailed(format!(
-                        "NameNode for {} returned no delegation token; delegation tokens require \
-                         Kerberos authentication",
-                        protocol.token_service()
-                    ))
-                })?;
+            let Some(token) = protocol.get_delegation_token(renewer).await?.token else {
+                continue;
+            };
             let mut token = Token::from(token);
             token.set_service(protocol.token_service());
             tokens.push(token);
