@@ -366,23 +366,21 @@ impl ClientBuilder {
 
     /// Synchronously create the [Client] instance from the provided settings.
     ///
-    /// Use [`Self::build_async`] from async code to keep configuration file reads and hostname
-    /// resolution off the Tokio worker thread.
+    /// Use [`Self::build_async`] from async code when Hadoop XML config files may be loaded from
+    /// disk.
     pub fn build(mut self) -> Result<Client> {
         let config = Configuration::new(self.config_dir.take(), self.config.take())?;
         self.build_with_config(config)
     }
 
-    /// Asynchronously create a [Client] instance. Configuration file reads and hostname
-    /// resolution run on Tokio's blocking thread pool.
-    pub async fn build_async(self) -> Result<Client> {
-        match tokio::task::spawn_blocking(move || self.build()).await {
-            Ok(result) => result,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => Err(HdfsError::OperationFailed(format!(
-                "client build task failed: {error}"
-            ))),
-        }
+    /// Asynchronously create a [Client] instance, loading XML config files without blocking a
+    /// Tokio worker thread.
+    ///
+    /// Use this method when building from async code and Hadoop XML configs may be loaded from
+    /// disk.
+    pub async fn build_async(mut self) -> Result<Client> {
+        let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
+        self.build_with_config(config)
     }
 
     fn build_with_config(self, config: Configuration) -> Result<Client> {
@@ -1274,7 +1272,7 @@ impl Client {
         {
             if !protocols
                 .iter()
-                .any(|protocol| protocol.token_service() == link.protocol.token_service())
+                .any(|protocol| protocol.service_key() == link.protocol.service_key())
             {
                 protocols.push(&link.protocol);
             }
@@ -1283,7 +1281,7 @@ impl Client {
     }
 
     /// The protocol of the name service that issued `token`.
-    fn namenode_protocol_for_token(&self, token: &Token) -> Result<&Arc<NamenodeProtocol>> {
+    async fn namenode_protocol_for_token(&self, token: &Token) -> Result<&Arc<NamenodeProtocol>> {
         const TOKEN_KIND: &str = "HDFS_DELEGATION_TOKEN";
         if token.kind() != TOKEN_KIND {
             return Err(HdfsError::InvalidArgument(format!(
@@ -1291,15 +1289,15 @@ impl Client {
                 token.kind()
             )));
         }
-        self.namenode_protocols()
-            .into_iter()
-            .find(|protocol| protocol.matches_token_service(token.service()))
-            .ok_or_else(|| {
-                HdfsError::InvalidArgument(format!(
-                    "Token for service {} was not issued by a NameNode this client uses",
-                    token.service()
-                ))
-            })
+        for protocol in self.namenode_protocols() {
+            if protocol.matches_token_service(token.service()).await? {
+                return Ok(protocol);
+            }
+        }
+        Err(HdfsError::InvalidArgument(format!(
+            "Token for service {} was not issued by a NameNode this client uses",
+            token.service()
+        )))
     }
 
     /// Get a delegation token from each name service this client uses that `renewer` may renew,
@@ -1319,7 +1317,7 @@ impl Client {
                 continue;
             };
             let mut token = Token::from(token);
-            token.set_service(protocol.token_service());
+            token.set_service(protocol.token_service().await?);
             tokens.push(token);
         }
         Ok(tokens)
@@ -1330,7 +1328,8 @@ impl Client {
     /// may renew it, and never beyond its maximum lifetime.
     pub async fn renew_delegation_token(&self, token: &Token) -> Result<u64> {
         let response = self
-            .namenode_protocol_for_token(token)?
+            .namenode_protocol_for_token(token)
+            .await?
             .renew_delegation_token(token)
             .await?;
         Ok(response.new_expiry_time)
@@ -1339,7 +1338,8 @@ impl Client {
     /// Cancel a delegation token issued by one of this client's name services, so it can no
     /// longer be used.
     pub async fn cancel_delegation_token(&self, token: &Token) -> Result<()> {
-        self.namenode_protocol_for_token(token)?
+        self.namenode_protocol_for_token(token)
+            .await?
             .cancel_delegation_token(token)
             .await?;
         Ok(())
@@ -1803,8 +1803,8 @@ mod test {
         assert_eq!(link.resolve("/").unwrap(), "/");
     }
 
-    #[test]
-    fn delegation_tokens_target_unique_viewfs_name_services() {
+    #[tokio::test]
+    async fn delegation_tokens_target_unique_viewfs_name_services() {
         let client = ClientBuilder::new()
             .with_url("viewfs://cluster")
             .with_config([
@@ -1824,17 +1824,16 @@ mod test {
             .build()
             .unwrap();
 
-        let mut services: Vec<_> = client
-            .namenode_protocols()
-            .into_iter()
-            .map(|protocol| protocol.token_service())
-            .collect();
+        let mut services = Vec::new();
+        for protocol in client.namenode_protocols() {
+            services.push(protocol.token_service().await.unwrap());
+        }
         services.sort_unstable();
         assert_eq!(services, ["127.0.0.1:9000", "127.0.0.1:9001"]);
     }
 
-    #[test]
-    fn delegation_token_routing_accepts_hostname_and_ha_endpoint_aliases() {
+    #[tokio::test]
+    async fn delegation_token_routing_accepts_hostname_and_ha_endpoint_aliases() {
         let direct = ClientBuilder::new()
             .with_url("hdfs://localhost:8020")
             .with_config([("hadoop.security.token.service.use_ip", "true")])
@@ -1842,8 +1841,14 @@ mod test {
             .unwrap();
         let legacy_token =
             super::Token::new(vec![], vec![], "HDFS_DELEGATION_TOKEN", "localhost:8020");
-        let protocol = direct.namenode_protocol_for_token(&legacy_token).unwrap();
-        assert_ne!(protocol.token_service(), legacy_token.service());
+        let protocol = direct
+            .namenode_protocol_for_token(&legacy_token)
+            .await
+            .unwrap();
+        assert_ne!(
+            protocol.token_service().await.unwrap(),
+            legacy_token.service()
+        );
 
         let ha = ClientBuilder::new()
             .with_url("hdfs://cluster")
@@ -1858,9 +1863,29 @@ mod test {
         for service in ["127.0.0.1:8020", "127.0.0.1:8021", "localhost:8021"] {
             let mut endpoint_token = legacy_token.clone();
             endpoint_token.set_service(service);
-            let protocol = ha.namenode_protocol_for_token(&endpoint_token).unwrap();
-            assert_eq!(protocol.token_service(), "ha-hdfs:cluster");
+            let protocol = ha
+                .namenode_protocol_for_token(&endpoint_token)
+                .await
+                .unwrap();
+            assert_eq!(protocol.token_service().await.unwrap(), "ha-hdfs:cluster");
         }
+    }
+
+    #[test]
+    fn building_a_client_does_not_resolve_namenode_addresses() {
+        // A host under the reserved .invalid TLD never resolves, so a lookup would only fall
+        // back to the hostname. The service key must be the unresolved address either way, and
+        // building must not need DNS at all.
+        let client = ClientBuilder::new()
+            .with_url("hdfs://namenode.invalid:8020")
+            .build()
+            .unwrap();
+        let keys: Vec<_> = client
+            .namenode_protocols()
+            .into_iter()
+            .map(|protocol| protocol.service_key().to_owned())
+            .collect();
+        assert_eq!(keys, ["namenode.invalid:8020"]);
     }
 
     #[tokio::test]

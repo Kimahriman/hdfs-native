@@ -101,12 +101,17 @@ impl NamenodeProtocol {
     }
 
     /// The service name of delegation tokens issued by this NameNode or name service.
-    pub(crate) fn token_service(&self) -> &str {
-        self.proxy.token_service()
+    pub(crate) async fn token_service(&self) -> Result<String> {
+        self.proxy.token_service().await
     }
 
-    pub(crate) fn matches_token_service(&self, service: &str) -> bool {
-        self.proxy.matches_token_service(service)
+    /// Identifies this name service without resolving any address.
+    pub(crate) fn service_key(&self) -> &str {
+        self.proxy.service_key()
+    }
+
+    pub(crate) async fn matches_token_service(&self, service: &str) -> Result<bool> {
+        self.proxy.matches_token_service(service).await
     }
 
     pub(crate) async fn get_delegation_token(

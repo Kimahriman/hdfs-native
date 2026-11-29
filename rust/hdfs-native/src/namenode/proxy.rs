@@ -42,10 +42,11 @@ struct ProxyConnection {
     url: String,
     inner: Arc<tokio::sync::Mutex<Option<RpcConnection<AlignmentContext>>>>,
     alignment_context: Option<Arc<Mutex<AlignmentContext>>>,
-    /// The service of delegation tokens for this NameNode
-    token_service: String,
-    /// Other services that name tokens for this NameNode, tried after `token_service`
-    token_service_aliases: Vec<String>,
+    /// `ha-hdfs:<nameservice>` when this NameNode belongs to a logical name service
+    logical_token_service: Option<String>,
+    /// Delegation token services for this NameNode, resolved on first use so building a client
+    /// never waits on DNS
+    token_services: tokio::sync::OnceCell<TokenServices>,
     effective_user: Option<String>,
     auth: Option<Arc<ClientAuth>>,
     config: Arc<Configuration>,
@@ -96,36 +97,44 @@ impl ProxyConnection {
     fn new(
         url: String,
         alignment_context: Option<Arc<Mutex<AlignmentContext>>>,
-        token_service: String,
+        logical_token_service: Option<String>,
         effective_user: Option<String>,
         auth: Option<Arc<ClientAuth>>,
         config: Arc<Configuration>,
         handle: Handle,
     ) -> Self {
-        // Tokens named by the address in the URL, as hdfs-native named them before resolving
-        // addresses like Java, and, in an HA name service, tokens for this NameNode's own
-        // address, like the ones Hadoop clones from the logical token
-        let mut token_service_aliases = Vec::new();
-        if token_service.starts_with("ha-hdfs:") {
-            let endpoint_service = config.token_service(&url);
-            if endpoint_service != url {
-                token_service_aliases.push(endpoint_service);
-            }
-        }
-        if url != token_service {
-            token_service_aliases.push(url.clone());
-        }
         ProxyConnection {
             url,
             inner: Arc::new(tokio::sync::Mutex::new(None)),
             alignment_context,
-            token_service,
-            token_service_aliases,
+            logical_token_service,
+            token_services: tokio::sync::OnceCell::new(),
             effective_user,
             auth,
             config,
             handle,
         }
+    }
+
+    /// The delegation token services for this NameNode. Resolving the address can block on DNS,
+    /// so it runs on the blocking thread pool, once, when a connection or token operation first
+    /// needs it.
+    async fn token_services(&self) -> Result<&TokenServices> {
+        self.token_services
+            .get_or_try_init(|| async {
+                let config = Arc::clone(&self.config);
+                let url = self.url.clone();
+                let logical = self.logical_token_service.clone();
+                self.handle
+                    .spawn_blocking(move || TokenServices::resolve(&config, url, logical))
+                    .await
+                    .map_err(|error| {
+                        HdfsError::OperationFailed(format!(
+                            "Failed to resolve token service: {error}"
+                        ))
+                    })
+            })
+            .await
     }
 
     async fn call(
@@ -134,6 +143,10 @@ impl ProxyConnection {
         message: &[u8],
         write: bool,
     ) -> std::result::Result<Bytes, ProxyCallError> {
+        let token_services = self
+            .token_services()
+            .await
+            .map_err(ProxyCallError::before_request)?;
         for attempt in 0..2 {
             let rpc_response = {
                 let mut connection = self.inner.lock().await;
@@ -146,11 +159,11 @@ impl ProxyConnection {
                                 RpcConnectionOptions {
                                     protocol: PROTOCOL,
                                     token_kind: TOKEN_KIND,
-                                    token_service: &self.token_service,
+                                    token_service: &token_services.primary,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
                                 },
-                                &self.token_service_aliases,
+                                &token_services.aliases,
                                 self.alignment_context.clone(),
                                 &self.config,
                                 &self.handle,
@@ -193,6 +206,43 @@ impl ProxyConnection {
     }
 }
 
+/// The services that name delegation tokens for one NameNode.
+#[derive(Debug)]
+struct TokenServices {
+    /// The service tried first: `ha-hdfs:<nameservice>`, or the NameNode's address resolved
+    /// like Hadoop's `SecurityUtil.buildTokenService`
+    primary: String,
+    /// Other services tried after `primary`: the address in the URL, as hdfs-native named
+    /// tokens before resolving addresses like Java, and, in an HA name service, this
+    /// NameNode's own resolved address, like the tokens Hadoop clones from the logical token
+    aliases: Vec<String>,
+}
+
+impl TokenServices {
+    fn resolve(config: &Configuration, url: String, logical: Option<String>) -> Self {
+        let endpoint = config.token_service(&url);
+        let (primary, mut aliases) = match logical {
+            Some(logical) => {
+                let aliases = if endpoint != url {
+                    vec![endpoint]
+                } else {
+                    Vec::new()
+                };
+                (logical, aliases)
+            }
+            None => (endpoint, Vec::new()),
+        };
+        if url != primary {
+            aliases.push(url);
+        }
+        Self { primary, aliases }
+    }
+
+    fn matches(&self, service: &str) -> bool {
+        self.primary == service || self.aliases.iter().any(|alias| alias == service)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NameServiceProxy {
     proxy_connections: Vec<ProxyConnection>,
@@ -203,7 +253,9 @@ pub(crate) struct NameServiceProxy {
     failover_max_attempts: u32,
     failover_sleep_base_millis: u64,
     failover_sleep_max_millis: u64,
-    token_service: String,
+    /// Identifies this name service without resolving it: `ha-hdfs:<nameservice>` or the
+    /// NameNode's `host:port`
+    service_key: String,
 }
 
 impl NameServiceProxy {
@@ -244,10 +296,9 @@ impl NameServiceProxy {
         };
 
         // Delegation tokens for a name service are named by its logical name, and tokens for a
-        // single NameNode by its address, resolved to an IP address like Hadoop's
-        // SecurityUtil.buildTokenService
-        let token_service = match nameservice.port() {
-            Some(port) => config.token_service(&format!("{host}:{port}")),
+        // single NameNode by its address. Addresses are resolved lazily, see `TokenServices`.
+        let service_key = match nameservice.port() {
+            Some(port) => format!("{host}:{port}"),
             None => format!("ha-hdfs:{host}"),
         };
 
@@ -256,7 +307,7 @@ impl NameServiceProxy {
             vec![ProxyConnection::new(
                 url,
                 alignment_context,
-                token_service.clone(),
+                None,
                 effective_user,
                 auth,
                 Arc::clone(&config),
@@ -271,7 +322,7 @@ impl NameServiceProxy {
                     ProxyConnection::new(
                         url,
                         alignment_context.clone(),
-                        token_service.clone(),
+                        Some(service_key.clone()),
                         effective_user.clone(),
                         auth.clone(),
                         Arc::clone(&config),
@@ -299,7 +350,7 @@ impl NameServiceProxy {
                 failover_max_attempts: config.failover_max_attempts(),
                 failover_sleep_base_millis: config.failover_sleep_base_millis(),
                 failover_sleep_max_millis: config.failover_sleep_max_millis(),
-                token_service,
+                service_key,
             })
         }
     }
@@ -318,19 +369,33 @@ impl NameServiceProxy {
         Ok(())
     }
 
-    /// The service name of delegation tokens for this name service.
-    pub(crate) fn token_service(&self) -> &str {
-        &self.token_service
+    /// Identifies this name service without resolving any address.
+    pub(crate) fn service_key(&self) -> &str {
+        &self.service_key
     }
 
-    pub(crate) fn matches_token_service(&self, service: &str) -> bool {
-        self.token_service == service
-            || self.proxy_connections.iter().any(|connection| {
-                connection
-                    .token_service_aliases
-                    .iter()
-                    .any(|alias| alias == service)
-            })
+    /// The service name of delegation tokens for this name service.
+    pub(crate) async fn token_service(&self) -> Result<String> {
+        match self.proxy_connections.as_slice() {
+            [connection] if connection.logical_token_service.is_none() => {
+                Ok(connection.token_services().await?.primary.clone())
+            }
+            _ => Ok(self.service_key.clone()),
+        }
+    }
+
+    /// Whether `service` names delegation tokens for this name service, including the aliases
+    /// accepted when authenticating.
+    pub(crate) async fn matches_token_service(&self, service: &str) -> Result<bool> {
+        if self.service_key == service {
+            return Ok(true);
+        }
+        for connection in &self.proxy_connections {
+            if connection.token_services().await?.matches(service) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn is_retriable(exception: &str) -> bool {
