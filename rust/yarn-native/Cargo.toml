@@ -10,7 +10,7 @@ license = "Apache-2.0"
 
 [dependencies]
 bytes = { workspace = true }
-hadoop-native = { version = "0.1.0", path = "../hadoop-native" }
+hadoop-native = { version = "0.1.1", path = "../hadoop-native" }
 log = { workspace = true }
 prost = "0.14"
 rand = "0.10"

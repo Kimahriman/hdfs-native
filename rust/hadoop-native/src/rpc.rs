@@ -174,6 +174,27 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         config: &Configuration,
         handle: &Handle,
     ) -> Result<Self> {
+        Self::connect_with_token_service_aliases(
+            url,
+            options,
+            &[],
+            alignment_context,
+            config,
+            handle,
+        )
+        .await
+    }
+
+    /// Connects with additional service names for token lookup. The primary service in
+    /// `options` is tried first, followed by the aliases in the order provided.
+    pub async fn connect_with_token_service_aliases(
+        url: &str,
+        options: RpcConnectionOptions<'_>,
+        token_service_aliases: &[String],
+        alignment_context: Option<Arc<Mutex<C>>>,
+        config: &Configuration,
+        handle: &Handle,
+    ) -> Result<Self> {
         let client_id = Uuid::new_v4().to_bytes_le().to_vec();
         let next_call_id = AtomicI32::new(0);
         let call_map = Arc::new(Mutex::new(Some(HashMap::new())));
@@ -191,10 +212,13 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
             stream.write_all(&(0i8).to_be_bytes()).await?;
         }
 
+        let token_services: Vec<_> = std::iter::once(options.token_service.to_owned())
+            .chain(token_service_aliases.iter().cloned())
+            .collect();
         let negotiation = negotiate_sasl_session(
             stream,
             options.token_kind,
-            options.token_service,
+            &token_services,
             config,
             options.effective_user,
             options.auth,

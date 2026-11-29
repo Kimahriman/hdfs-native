@@ -54,7 +54,7 @@ pub trait SaslSession: Send + Sync {
 pub(crate) async fn negotiate_sasl_session(
     stream: TcpStream,
     token_kind: &str,
-    service: &str,
+    services: &[String],
     config: &Configuration,
     effective_user: Option<String>,
     auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
@@ -84,11 +84,11 @@ pub(crate) async fn negotiate_sasl_session(
             SaslState::Negotiate => {
                 let auths = std::mem::take(&mut message.auths);
                 let token_kind = token_kind.to_owned();
-                let service = service.to_owned();
+                let services = services.to_vec();
                 let effective_user = effective_user.clone();
                 let auth = auth.clone();
                 let (mut selected_auth, selected_session) = run_blocking(move || {
-                    select_method(&auths, &token_kind, &service, effective_user, auth)
+                    select_method(&auths, &token_kind, &services, effective_user, auth)
                 })
                 .await?;
                 session = selected_session;
@@ -210,16 +210,18 @@ where
 fn select_method(
     auths: &[SaslAuth],
     token_kind: &str,
-    service: &str,
+    services: &[String],
     effective_user: Option<String>,
     client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
 ) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
     let user = User::get();
-    for auth in auths.iter() {
-        match (
-            AuthMethod::parse(&auth.method),
-            user.get_token(token_kind, service),
-        ) {
+    let token = if client_auth.is_none() {
+        user.find_token(token_kind, services)
+    } else {
+        None
+    };
+    for auth in auths {
+        match (AuthMethod::parse(&auth.method), token) {
             (Some(AuthMethod::Simple), _) => {
                 return Ok((auth.clone(), None));
             }
@@ -232,7 +234,7 @@ fn select_method(
                 )?;
                 return Ok((auth.clone(), Some(Box::new(session))));
             }
-            (Some(AuthMethod::Token), Some(token)) if client_auth.is_none() => {
+            (Some(AuthMethod::Token), Some(token)) => {
                 let session = DigestSaslSession::from_token(
                     auth.protocol().to_string(),
                     auth.server_id().to_string(),
