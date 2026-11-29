@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     HdfsError, Result,
     config::Configuration,
-    datanode::connection::{DatanodeConnection, Op},
+    datanode::connection::{DatanodeConnection, DatanodeConnectionCache, Op},
     ec::EcSchema,
     encryption::codec::{FileCipher, FileCryptoCodec},
     namenode::protocol::NamenodeProtocol,
@@ -57,6 +57,7 @@ impl DeadNodes {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_block_stream(
     protocol: Arc<NamenodeProtocol>,
+    datanode_connections: Arc<DatanodeConnectionCache>,
     block: hdfs::LocatedBlockProto,
     offset: usize,
     len: usize,
@@ -68,13 +69,29 @@ pub(crate) fn get_block_stream(
 ) -> BoxStream<'static, Result<Bytes>> {
     if let Some(ec_schema) = ec_schema {
         StripedBlockStream::new(
-            protocol, block, offset, len, ec_schema, config, handle, crypto,
+            protocol,
+            datanode_connections,
+            block,
+            offset,
+            len,
+            ec_schema,
+            config,
+            handle,
+            crypto,
         )
         .into_stream()
         .boxed()
     } else {
         ReplicatedBlockStream::new(
-            protocol, block, offset, len, config, handle, crypto, dead_nodes,
+            protocol,
+            datanode_connections,
+            block,
+            offset,
+            len,
+            config,
+            handle,
+            crypto,
+            dead_nodes,
         )
         .into_stream()
         .boxed()
@@ -85,6 +102,7 @@ pub(crate) fn get_block_stream(
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_send(
     protocol: &Arc<NamenodeProtocol>,
+    datanode_connections: &DatanodeConnectionCache,
     datanode_id: &hdfs::DatanodeIdProto,
     block: &hdfs::ExtendedBlockProto,
     token: common::TokenProto,
@@ -103,7 +121,7 @@ async fn connect_and_send(
 
     let mut remaining_attempts = 2;
     while remaining_attempts > 0 {
-        if let Some(mut conn) = protocol.datanode_connections().get(datanode_id, config) {
+        if let Some(mut conn) = datanode_connections.get(datanode_id, config) {
             conn.apply_socket_timeout(config, handle);
             let message = hdfs::OpReadBlockProto {
                 header: conn.build_header(block, Some(token.clone())),
@@ -152,6 +170,7 @@ async fn connect_and_send(
 
 struct ReplicatedBlockStream {
     protocol: Arc<NamenodeProtocol>,
+    datanode_connections: Arc<DatanodeConnectionCache>,
     block: hdfs::LocatedBlockProto,
     offset: usize,
     len: usize,
@@ -172,6 +191,7 @@ impl ReplicatedBlockStream {
     #[allow(clippy::too_many_arguments)]
     fn new(
         protocol: Arc<NamenodeProtocol>,
+        datanode_connections: Arc<DatanodeConnectionCache>,
         block: hdfs::LocatedBlockProto,
         offset: usize,
         len: usize,
@@ -184,6 +204,7 @@ impl ReplicatedBlockStream {
 
         Self {
             protocol,
+            datanode_connections,
             block,
             offset,
             len,
@@ -219,6 +240,7 @@ impl ReplicatedBlockStream {
 
             match connect_and_send(
                 &self.protocol,
+                &self.datanode_connections,
                 datanode,
                 &self.block.b,
                 self.block.block_token.clone(),
@@ -339,7 +361,7 @@ impl ReplicatedBlockStream {
             return;
         };
         match listener.await.unwrap() {
-            Ok(conn) => self.protocol.datanode_connections().release(conn),
+            Ok(conn) => self.datanode_connections.release(conn),
             Err(e) => {
                 warn!(
                     "Failed to finish block {} after reading all data: {:?}",
@@ -484,6 +506,7 @@ impl CellReader {
 /// `data_units * cell_size * 2` of extra data being read from disk (basically two extra "rows" of data).
 struct StripedBlockStream {
     protocol: Arc<NamenodeProtocol>,
+    datanode_connections: Arc<DatanodeConnectionCache>,
     block: LocatedBlockProto,
     block_map: HashMap<usize, (hdfs::DatanodeInfoProto, common::TokenProto)>,
     remaining: usize,
@@ -509,6 +532,7 @@ impl StripedBlockStream {
     #[allow(clippy::too_many_arguments)]
     fn new(
         protocol: Arc<NamenodeProtocol>,
+        datanode_connections: Arc<DatanodeConnectionCache>,
         block: hdfs::LocatedBlockProto,
         offset: usize,
         len: usize,
@@ -551,6 +575,7 @@ impl StripedBlockStream {
 
         Self {
             protocol,
+            datanode_connections,
             block,
             block_map,
             remaining: len,
@@ -702,6 +727,7 @@ impl StripedBlockStream {
             // once on the post-decode output in `read_slice`, not on each cell.
             let block_stream = ReplicatedBlockStream::new(
                 Arc::clone(&self.protocol),
+                Arc::clone(&self.datanode_connections),
                 block,
                 self.current_block_start,
                 len,
@@ -760,22 +786,14 @@ mod test {
     use super::{DeadNodes, ReplicatedBlockStream};
     use crate::Result;
     use crate::config::Configuration;
+    use crate::datanode::connection::DatanodeConnectionCache;
     use crate::datanode::fake_datanode::{
-        connect, counting_datanode, encode_packet, fake_datanode, fake_namenode,
-        socket_timeout_config, stalling_datanode,
+        block_packets, connect, encode_packet, fake_datanode, fake_namenode, socket_timeout_config,
+        stalling_datanode,
     };
     use crate::namenode::protocol::NamenodeProtocol;
     use crate::namenode::proxy::NameServiceProxy;
     use crate::proto::hdfs;
-
-    fn block_packets() -> Vec<Vec<u8>> {
-        vec![
-            encode_packet(b"abcd", 0),
-            encode_packet(b"efgh", 4),
-            encode_packet(b"ijkl", 8),
-            encode_packet(b"", 12),
-        ]
-    }
 
     fn located_block(datanodes: Vec<hdfs::DatanodeIdProto>) -> hdfs::LocatedBlockProto {
         hdfs::LocatedBlockProto {
@@ -808,17 +826,19 @@ mod test {
         block: hdfs::LocatedBlockProto,
         config: &Arc<Configuration>,
     ) -> Result<Vec<u8>> {
-        read_block_with(protocol, block, config, &Arc::default()).await
+        read_block_with(protocol, block, config, &Arc::default(), &Arc::default()).await
     }
 
     async fn read_block_with(
         protocol: &Arc<NamenodeProtocol>,
         block: hdfs::LocatedBlockProto,
         config: &Arc<Configuration>,
+        datanode_connections: &Arc<DatanodeConnectionCache>,
         dead_nodes: &Arc<DeadNodes>,
     ) -> Result<Vec<u8>> {
         let stream = ReplicatedBlockStream::new(
             Arc::clone(protocol),
+            Arc::clone(datanode_connections),
             block,
             0,
             12,
@@ -841,16 +861,29 @@ mod test {
         let healthy = fake_datanode(block_packets(), Duration::ZERO).await;
         let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
         let protocol = namenode_protocol(&url, &config);
+        let datanode_connections = Arc::default();
         let dead_nodes = Arc::new(DeadNodes::default());
         let block = located_block(vec![stalled, healthy]);
 
-        let first = read_block_with(&protocol, block.clone(), &config, &dead_nodes)
-            .await
-            .unwrap();
+        let first = read_block_with(
+            &protocol,
+            block.clone(),
+            &config,
+            &datanode_connections,
+            &dead_nodes,
+        )
+        .await
+        .unwrap();
         let started = Instant::now();
-        let second = read_block_with(&protocol, block, &config, &dead_nodes)
-            .await
-            .unwrap();
+        let second = read_block_with(
+            &protocol,
+            block,
+            &config,
+            &datanode_connections,
+            &dead_nodes,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(first, b"abcdefghijkl");
         assert_eq!(second, b"abcdefghijkl");
@@ -880,12 +913,19 @@ mod test {
         let healthy = fake_datanode(block_packets(), Duration::ZERO).await;
         let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
         let protocol = namenode_protocol(&url, &config);
-        protocol
-            .datanode_connections()
-            .release(connect(&stalled, &socket_timeout_config(0)).await);
+        let datanode_connections = Arc::new(DatanodeConnectionCache::default());
+        datanode_connections.release(connect(&stalled, &socket_timeout_config(0)).await);
         let block = located_block(vec![stalled, healthy]);
 
-        let data = read_block(&protocol, block, &config).await.unwrap();
+        let data = read_block_with(
+            &protocol,
+            block,
+            &config,
+            &datanode_connections,
+            &Arc::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(data, b"abcdefghijkl");
     }
@@ -911,45 +951,24 @@ mod test {
         let config = Arc::new(socket_timeout_config(200));
         let stalled = fake_datanode(vec![], Duration::ZERO).await;
         let healthy = fake_datanode(block_packets(), Duration::from_millis(150)).await;
-        let protocol = namenode_protocol("hdfs://127.0.0.1:1", &config);
+        let datanode_connections = Arc::new(DatanodeConnectionCache::default());
         for datanode in [&stalled, &healthy] {
-            protocol
-                .datanode_connections()
-                .release(connect(datanode, &config).await);
+            datanode_connections.release(connect(datanode, &config).await);
         }
 
+        let protocol = namenode_protocol("hdfs://127.0.0.1:1", &config);
         let block = located_block(vec![stalled, healthy]);
 
-        let data = read_block(&protocol, block, &config).await.unwrap();
+        let data = read_block_with(
+            &protocol,
+            block,
+            &config,
+            &datanode_connections,
+            &Arc::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(data, b"abcdefghijkl");
-    }
-
-    #[tokio::test]
-    async fn clients_do_not_share_datanode_connections() {
-        let config = Arc::new(socket_timeout_config(0));
-        let (datanode, accepted) = counting_datanode(block_packets()).await;
-        let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
-        let first_client = namenode_protocol(&url, &config);
-        let second_client = namenode_protocol(&url, &config);
-        let block = located_block(vec![datanode]);
-
-        read_block(&first_client, block.clone(), &config)
-            .await
-            .unwrap();
-        assert_eq!(accepted(), 1);
-
-        // The first client's idle connection is not handed to the second client.
-        read_block(&second_client, block.clone(), &config)
-            .await
-            .unwrap();
-        assert_eq!(accepted(), 2);
-
-        // Each client still reuses its own idle connection.
-        read_block(&first_client, block.clone(), &config)
-            .await
-            .unwrap();
-        read_block(&second_client, block, &config).await.unwrap();
-        assert_eq!(accepted(), 2);
     }
 }

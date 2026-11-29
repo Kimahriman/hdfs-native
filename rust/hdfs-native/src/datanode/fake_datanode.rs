@@ -88,35 +88,61 @@ async fn serve_read(mut socket: TcpStream, writes: Vec<Vec<u8>>, delay: Duration
     }
 }
 
-pub(crate) async fn fake_datanode(writes: Vec<Vec<u8>>, delay: Duration) -> hdfs::DatanodeIdProto {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(serve_read(socket, writes.clone(), delay));
-        }
-    });
-    datanode_id(port)
+/// Packets for a 12 byte block containing `abcdefghijkl`.
+pub(crate) fn block_packets() -> Vec<Vec<u8>> {
+    vec![
+        encode_packet(b"abcd", 0),
+        encode_packet(b"efgh", 4),
+        encode_packet(b"ijkl", 8),
+        encode_packet(b"", 12),
+    ]
 }
 
-/// A fake DataNode that serves reads like [`fake_datanode`] and reports how many connections it
-/// has accepted.
+pub(crate) async fn fake_datanode(writes: Vec<Vec<u8>>, delay: Duration) -> hdfs::DatanodeIdProto {
+    counting_datanode(writes, delay).await.0
+}
+
+/// Connections a fake DataNode has accepted, and how many of them the client has not closed.
+#[derive(Default)]
+pub(crate) struct Connections {
+    accepted: AtomicUsize,
+    closed: AtomicUsize,
+}
+
+impl Connections {
+    pub(crate) fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn open(&self) -> usize {
+        // Load `closed` first: every closed connection was accepted before it closed.
+        let closed = self.closed.load(Ordering::SeqCst);
+        self.accepted() - closed
+    }
+}
+
+/// A fake DataNode like [`fake_datanode`] that also counts its connections.
 pub(crate) async fn counting_datanode(
     writes: Vec<Vec<u8>>,
-) -> (hdfs::DatanodeIdProto, impl Fn() -> usize) {
+    delay: Duration,
+) -> (hdfs::DatanodeIdProto, Arc<Connections>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&accepted);
+    let connections = Arc::new(Connections::default());
+    let counted = Arc::clone(&connections);
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
-            counter.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(serve_read(socket, writes.clone(), Duration::ZERO));
+            counted.accepted.fetch_add(1, Ordering::SeqCst);
+            let counted = Arc::clone(&counted);
+            let writes = writes.clone();
+            tokio::spawn(async move {
+                serve_read(socket, writes, delay).await;
+                counted.closed.fetch_add(1, Ordering::SeqCst);
+            });
         }
     });
-    (datanode_id(port), move || accepted.load(Ordering::SeqCst))
+    (datanode_id(port), connections)
 }
 
 async fn serve_handshake(mut socket: TcpStream, writes: Vec<Vec<u8>>, delay: Duration) {

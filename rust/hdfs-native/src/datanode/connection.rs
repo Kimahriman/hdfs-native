@@ -470,8 +470,8 @@ type DatanodeConnectionCacheEntry = VecDeque<(Instant, DatanodeConnection)>;
 /// Idle DataNode read connections, keyed by DataNode address, kept for reuse by later reads.
 ///
 /// A connection keeps the data transfer session it was negotiated with, including SASL and the
-/// data encryption key. Each [`NamenodeProtocol`](crate::namenode::protocol::NamenodeProtocol)
-/// therefore owns its own cache, so clients never reuse each other's connections.
+/// data encryption key. Each [`Client`](crate::Client) therefore owns its own cache, which its
+/// clones and mount links share, so clients never reuse each other's connections.
 #[derive(Default)]
 pub(crate) struct DatanodeConnectionCache {
     cache: Mutex<HashMap<String, DatanodeConnectionCacheEntry>>,
@@ -490,19 +490,21 @@ impl DatanodeConnectionCache {
         datanode_id: &hdfs::DatanodeIdProto,
         config: &Configuration,
     ) -> Option<DatanodeConnection> {
-        // Keep things simple and just expire cache entries when checking the cache. We could
-        // move this to its own task but that will add a little more complexity.
-        self.remove_expired();
-
         let url = datanode_url(datanode_id, config);
         let mut cache = self.cache.lock().unwrap();
 
+        // Keep things simple and just expire cache entries when checking the cache. We could
+        // move this to its own task but that will add a little more complexity.
+        let now = Instant::now();
+        cache.retain(|_, conns| {
+            conns.retain(|(expire_at, _)| *expire_at > now);
+            !conns.is_empty()
+        });
+
         cache
             .get_mut(&url)
-            .iter_mut()
-            .flat_map(|conns| conns.pop_front())
+            .and_then(|conns| conns.pop_front())
             .map(|(_, conn)| conn)
-            .next()
     }
 
     pub(crate) fn release(&self, conn: DatanodeConnection) {
@@ -512,14 +514,6 @@ impl DatanodeConnectionCache {
             .entry(conn.url.clone())
             .or_default()
             .push_back((expire_at, conn));
-    }
-
-    fn remove_expired(&self) {
-        let mut cache = self.cache.lock().unwrap();
-        let now = Instant::now();
-        for values in cache.values_mut() {
-            values.retain(|(expire_at, _)| expire_at > &now)
-        }
     }
 }
 

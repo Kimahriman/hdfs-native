@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use crate::Result;
 use crate::acl::{AclEntry, FsAction};
-use crate::datanode::connection::DatanodeConnectionCache;
 use crate::namenode::proxy::NameServiceProxy;
 use crate::proto::hdfs::{
     self, DataEncryptionKeyProto, FsServerDefaultsProto, GetDataEncryptionKeyResponseProto,
@@ -36,7 +35,6 @@ pub(crate) struct NamenodeProtocol {
     // We need a sync mutex for these
     server_defaults: tokio::sync::Mutex<Option<FsServerDefaultsProto>>,
     encryption_key: tokio::sync::Mutex<Option<DataEncryptionKeyProto>>,
-    datanode_connections: DatanodeConnectionCache,
 }
 
 impl NamenodeProtocol {
@@ -50,13 +48,7 @@ impl NamenodeProtocol {
             lease_renewer: Mutex::new(None),
             server_defaults: tokio::sync::Mutex::new(None),
             encryption_key: tokio::sync::Mutex::new(None),
-            datanode_connections: DatanodeConnectionCache::default(),
         }
-    }
-
-    /// Idle DataNode connections opened by this client's reads through this NameNode.
-    pub(crate) fn datanode_connections(&self) -> &DatanodeConnectionCache {
-        &self.datanode_connections
     }
 
     async fn call<Req, Res>(

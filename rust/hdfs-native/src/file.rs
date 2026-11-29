@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 
 use crate::config::Configuration;
+use crate::datanode::connection::DatanodeConnectionCache;
 use crate::datanode::reader::{DeadNodes, get_block_stream};
 use crate::datanode::writer::BlockWriter;
 use crate::ec::{EcSchema, resolve_ec_policy};
@@ -34,6 +35,7 @@ struct PendingRead {
 
 pub struct FileReader {
     protocol: Arc<NamenodeProtocol>,
+    datanode_connections: Arc<DatanodeConnectionCache>,
     located_blocks: hdfs::LocatedBlocksProto,
     ec_schema: Option<EcSchema>,
     position: usize,
@@ -47,6 +49,7 @@ pub struct FileReader {
 impl FileReader {
     pub(crate) fn new(
         protocol: Arc<NamenodeProtocol>,
+        datanode_connections: Arc<DatanodeConnectionCache>,
         located_blocks: hdfs::LocatedBlocksProto,
         ec_schema: Option<EcSchema>,
         config: Arc<Configuration>,
@@ -55,6 +58,7 @@ impl FileReader {
     ) -> Self {
         Self {
             protocol,
+            datanode_connections,
             located_blocks,
             ec_schema,
             position: 0,
@@ -173,6 +177,7 @@ impl FileReader {
                     let block_end = usize::min(offset + len, block_file_end) - block_file_start;
                     Some(get_block_stream(
                         Arc::clone(&self.protocol),
+                        Arc::clone(&self.datanode_connections),
                         block.clone(),
                         block_start,
                         block_end - block_start,
