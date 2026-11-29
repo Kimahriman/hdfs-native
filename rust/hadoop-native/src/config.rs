@@ -301,6 +301,22 @@ mod tests {
     }
 
     #[test]
+    fn token_services_lowercase_hostnames() {
+        let config = Configuration::new(
+            None,
+            Some(HashMap::from([(
+                super::TOKEN_SERVICE_USE_IP.to_owned(),
+                "false".to_owned(),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            config.token_service("NameNode.EXAMPLE:8020"),
+            "namenode.example:8020"
+        );
+    }
+
+    #[test]
     fn reads_ipc_client_connect_timeout() {
         let default_config = Configuration::new(None, None).unwrap();
         assert_eq!(

@@ -8,7 +8,6 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::Result;
 use crate::acl::{AclEntry, FsAction};
 use crate::namenode::proxy::NameServiceProxy;
 use crate::proto::common;
@@ -16,8 +15,18 @@ use crate::proto::hdfs::{
     self, DataEncryptionKeyProto, FsServerDefaultsProto, GetDataEncryptionKeyResponseProto,
     acl_entry_proto::FsActionProto,
 };
+use crate::{Result, Token};
 
 const LEASE_RENEWAL_INTERVAL_SECS: u64 = 30;
+
+fn delegation_token_proto(token: &Token) -> common::TokenProto {
+    common::TokenProto {
+        identifier: token.identifier().to_vec(),
+        password: token.password().to_vec(),
+        kind: token.kind().to_owned(),
+        service: token.service().to_owned(),
+    }
+}
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct LeasedFile {
@@ -112,17 +121,21 @@ impl NamenodeProtocol {
 
     pub(crate) async fn renew_delegation_token(
         &self,
-        token: common::TokenProto,
+        token: &Token,
     ) -> Result<common::RenewDelegationTokenResponseProto> {
-        let message = common::RenewDelegationTokenRequestProto { token };
+        let message = common::RenewDelegationTokenRequestProto {
+            token: delegation_token_proto(token),
+        };
         self.call_inner("renewDelegationToken", message, true).await
     }
 
     pub(crate) async fn cancel_delegation_token(
         &self,
-        token: common::TokenProto,
+        token: &Token,
     ) -> Result<common::CancelDelegationTokenResponseProto> {
-        let message = common::CancelDelegationTokenRequestProto { token };
+        let message = common::CancelDelegationTokenRequestProto {
+            token: delegation_token_proto(token),
+        };
         self.call_inner("cancelDelegationToken", message, true)
             .await
     }

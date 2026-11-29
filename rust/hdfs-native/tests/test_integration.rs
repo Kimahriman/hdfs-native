@@ -26,6 +26,13 @@ mod test {
         let _dfs = MiniDfs::default();
         let client = ClientBuilder::new().build().unwrap();
 
+        assert!(
+            client
+                .get_delegation_tokens("hdfs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         test_basic_hdfs_suite(&client).await.unwrap();
         assert_security_enabled_client_fallback().await;
     }
@@ -80,10 +87,19 @@ mod test {
         assert_eq!(token.service(), expected_service);
         if let Some(by_hostname) = hostname_url(url) {
             let hostname_client = ClientBuilder::new().with_url(&by_hostname).build().unwrap();
-            let hostname_tokens = hostname_client.get_delegation_tokens("hdfs").await.unwrap();
-            assert_eq!(hostname_tokens[0].service(), expected_service);
+            let mut hostname_tokens = hostname_client.get_delegation_tokens("hdfs").await.unwrap();
+            let mut named_by_host = hostname_tokens.pop().unwrap();
+            assert_eq!(named_by_host.service(), expected_service);
+            named_by_host.set_service(by_hostname.trim_start_matches("hdfs://"));
+            assert!(
+                hostname_client
+                    .renew_delegation_token(&named_by_host)
+                    .await
+                    .unwrap()
+                    > 0
+            );
             hostname_client
-                .cancel_delegation_token(&hostname_tokens[0])
+                .cancel_delegation_token(&named_by_host)
                 .await
                 .unwrap();
         }

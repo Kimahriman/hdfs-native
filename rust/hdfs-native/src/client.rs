@@ -366,21 +366,21 @@ impl ClientBuilder {
 
     /// Synchronously create the [Client] instance from the provided settings.
     ///
-    /// Use [`Self::build_async`] from async code when Hadoop XML config files may be loaded from
-    /// disk.
+    /// Use [`Self::build_async`] from async code to keep configuration file reads and hostname
+    /// resolution off the Tokio worker thread.
     pub fn build(mut self) -> Result<Client> {
         let config = Configuration::new(self.config_dir.take(), self.config.take())?;
         self.build_with_config(config)
     }
 
-    /// Asynchronously create a [Client] instance, loading XML config files without blocking a
-    /// Tokio worker thread.
-    ///
-    /// Use this method when building from async code and Hadoop XML configs may be loaded from
-    /// disk.
-    pub async fn build_async(mut self) -> Result<Client> {
-        let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
-        self.build_with_config(config)
+    /// Asynchronously create a [Client] instance. Configuration file reads and hostname
+    /// resolution run on Tokio's blocking thread pool.
+    pub async fn build_async(self) -> Result<Client> {
+        tokio::task::spawn_blocking(move || self.build())
+            .await
+            .map_err(|error| {
+                HdfsError::OperationFailed(format!("client build task failed: {error}"))
+            })?
     }
 
     fn build_with_config(self, config: Configuration) -> Result<Client> {
@@ -1301,10 +1301,11 @@ impl Client {
     }
 
     /// Get a delegation token from each name service this client uses that `renewer` may renew,
-    /// like Hadoop's `FileSystem.addDelegationTokens`. A client for an `hdfs://` URL gets one
-    /// token; a viewfs client gets one per name service in its mount table.
+    /// like Hadoop's `FileSystem.addDelegationTokens`. A client for an `hdfs://` URL requests
+    /// one token. A ViewFS client requests one per name service in its mount table. Name services
+    /// that issue no token are skipped, so the result can be empty.
     ///
-    /// NameNodes only issue delegation tokens to clients that authenticated with Kerberos.
+    /// Secure NameNodes require clients to authenticate with Kerberos to issue delegation tokens.
     /// Each token's service is set so that clients find it in a token file named by
     /// `HADOOP_TOKEN_FILE_LOCATION`: `ha-hdfs:<nameservice>` for a logical name service, or
     /// the NameNode's address and port. Direct NameNode addresses use IPs by default and can
@@ -1328,7 +1329,7 @@ impl Client {
     pub async fn renew_delegation_token(&self, token: &Token) -> Result<u64> {
         let response = self
             .namenode_protocol_for_token(token)?
-            .renew_delegation_token(token.to_proto())
+            .renew_delegation_token(token)
             .await?;
         Ok(response.new_expiry_time)
     }
@@ -1337,7 +1338,7 @@ impl Client {
     /// longer be used.
     pub async fn cancel_delegation_token(&self, token: &Token) -> Result<()> {
         self.namenode_protocol_for_token(token)?
-            .cancel_delegation_token(token.to_proto())
+            .cancel_delegation_token(token)
             .await?;
         Ok(())
     }
@@ -1768,9 +1769,13 @@ mod test {
         let client = ClientBuilder::new()
             .with_config_dir(temp_dir.path().to_string_lossy().into_owned())
             .build_async()
-            .await;
+            .await
+            .unwrap();
 
-        assert!(client.is_ok());
+        assert!(matches!(
+            &client.rt_holder,
+            super::RuntimeHolder::Default(runtime) if runtime.get().is_none()
+        ));
     }
 
     #[test]
@@ -1824,6 +1829,53 @@ mod test {
             .collect();
         services.sort_unstable();
         assert_eq!(services, ["127.0.0.1:9000", "127.0.0.1:9001"]);
+    }
+
+    #[test]
+    fn delegation_token_routing_accepts_hostname_and_ha_endpoint_aliases() {
+        let direct = ClientBuilder::new()
+            .with_url("hdfs://localhost:8020")
+            .with_config([("hadoop.security.token.service.use_ip", "true")])
+            .build()
+            .unwrap();
+        let legacy_token =
+            super::Token::new(vec![], vec![], "HDFS_DELEGATION_TOKEN", "localhost:8020");
+        let protocol = direct.namenode_protocol_for_token(&legacy_token).unwrap();
+        assert_ne!(protocol.token_service(), legacy_token.service());
+
+        let ha = ClientBuilder::new()
+            .with_url("hdfs://cluster")
+            .with_config([
+                ("dfs.ha.namenodes.cluster", "nn1,nn2"),
+                ("dfs.namenode.rpc-address.cluster.nn1", "127.0.0.1:8020"),
+                ("dfs.namenode.rpc-address.cluster.nn2", "localhost:8021"),
+                ("hadoop.security.token.service.use_ip", "true"),
+            ])
+            .build()
+            .unwrap();
+        for service in ["127.0.0.1:8020", "127.0.0.1:8021", "localhost:8021"] {
+            let mut endpoint_token = legacy_token.clone();
+            endpoint_token.set_service(service);
+            let protocol = ha.namenode_protocol_for_token(&endpoint_token).unwrap();
+            assert_eq!(protocol.token_service(), "ha-hdfs:cluster");
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_token_operations_reject_non_hdfs_tokens() {
+        let client = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:8020")
+            .build()
+            .unwrap();
+        let token = super::Token::new(vec![], vec![], "KMS_DT", "127.0.0.1:8020");
+        assert!(matches!(
+            client.renew_delegation_token(&token).await,
+            Err(super::HdfsError::InvalidArgument(message)) if message.contains("KMS_DT")
+        ));
+        assert!(matches!(
+            client.cancel_delegation_token(&token).await,
+            Err(super::HdfsError::InvalidArgument(message)) if message.contains("KMS_DT")
+        ));
     }
 
     #[test]

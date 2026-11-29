@@ -1,6 +1,7 @@
 use bytes::{Buf, Bytes};
 use log::debug;
 use prost::Message;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -125,7 +126,7 @@ impl Token {
     }
 
     /// Converts the token to its protobuf representation.
-    pub fn to_proto(&self) -> TokenProto {
+    fn to_proto(&self) -> TokenProto {
         TokenProto {
             identifier: self.identifier.clone(),
             password: self.password.clone(),
@@ -303,6 +304,7 @@ impl Credentials {
     fn parse_writable(reader: &mut impl Buf) -> io::Result<Self> {
         let token_count = parse_length(reader)?;
         let mut credentials = Self::new();
+        let mut token_positions = HashMap::new();
 
         for _ in 0..token_count {
             let alias = parse_vint_string(reader)?;
@@ -314,25 +316,33 @@ impl Credentials {
             let kind = parse_vint_string(reader)?;
             let service = parse_vint_string(reader)?;
 
-            credentials.add_token(
-                alias,
+            insert_parsed_entry(
+                &mut credentials.tokens,
+                &mut token_positions,
                 Token {
-                    alias: String::new(),
+                    alias,
                     identifier,
                     password,
                     kind,
                     service,
                 },
+                Token::alias,
             );
         }
 
         // Files written by older Hadoop versions may end after the tokens
         if reader.has_remaining() {
             let key_count = parse_length(reader)?;
+            let mut key_positions = HashMap::new();
             for _ in 0..key_count {
                 let alias = parse_vint_string(reader)?;
                 let key = parse_bytes(reader)?;
-                credentials.add_secret_key(alias, key);
+                insert_parsed_entry(
+                    &mut credentials.secret_keys,
+                    &mut key_positions,
+                    (alias, key),
+                    |(alias, _)| alias,
+                );
             }
         }
 
@@ -343,20 +353,29 @@ impl Credentials {
         let storage = CredentialsProto::decode_length_delimited(reader)?;
 
         let mut credentials = Self::new();
-        for credential in storage.tokens.into_iter() {
-            if let Some(token) = credential.token {
-                credentials.add_token(
-                    credential.alias,
-                    Token {
-                        ..Token::from(token)
-                    },
+        let mut token_positions = HashMap::new();
+        for credential in storage.tokens {
+            if let Some(proto) = credential.token {
+                let mut token = Token::from(proto);
+                token.alias = credential.alias;
+                insert_parsed_entry(
+                    &mut credentials.tokens,
+                    &mut token_positions,
+                    token,
+                    Token::alias,
                 );
             }
         }
 
+        let mut key_positions = HashMap::new();
         for secret in storage.secrets {
             if let Some(key) = secret.secret {
-                credentials.add_secret_key(secret.alias, key);
+                insert_parsed_entry(
+                    &mut credentials.secret_keys,
+                    &mut key_positions,
+                    (secret.alias, key),
+                    |(alias, _)| alias,
+                );
             }
         }
         Ok(credentials)
@@ -403,6 +422,22 @@ impl Credentials {
         storage
             .encode_length_delimited(buf)
             .expect("a Vec has unlimited capacity");
+    }
+}
+
+/// Keep the first position and last value for each alias without scanning previously read entries.
+fn insert_parsed_entry<T>(
+    entries: &mut Vec<T>,
+    positions: &mut HashMap<String, usize>,
+    entry: T,
+    alias: impl FnOnce(&T) -> &str,
+) {
+    let end = entries.len();
+    let position = *positions.entry(alias(&entry).to_owned()).or_insert(end);
+    if position == end {
+        entries.push(entry);
+    } else {
+        entries[position] = entry;
     }
 }
 
@@ -923,6 +958,37 @@ mod tests {
         }
         // No temporary files are left behind.
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn credentials_parsing_keeps_last_entry_for_each_alias() {
+        let mut old_token = Token::new(vec![1], vec![2], "KIND", "service:8020");
+        old_token.alias = "token".to_owned();
+        let mut new_token = old_token.clone();
+        new_token.identifier = vec![3];
+        let mut other_token = old_token.clone();
+        other_token.alias = "other".to_owned();
+
+        // Build input with duplicate aliases without using the deduplicating public API.
+        let input = Credentials {
+            tokens: vec![old_token, other_token.clone(), new_token.clone()],
+            secret_keys: vec![("key".to_owned(), vec![1]), ("key".to_owned(), vec![2])],
+        };
+        for format in [SerializedFormat::Writable, SerializedFormat::Protobuf] {
+            let mut parsed = Credentials::from_bytes(&input.to_bytes(format)).unwrap();
+            assert_eq!(parsed.secret_key("key"), Some(&[2][..]), "{format:?}");
+            assert_eq!(
+                parsed.tokens(),
+                &[new_token.clone(), other_token.clone()],
+                "{format:?}"
+            );
+            assert_eq!(
+                parsed.remove_token("token"),
+                Some(new_token.clone()),
+                "{format:?}"
+            );
+            assert!(parsed.remove_token("token").is_none(), "{format:?}");
+        }
     }
 
     #[test]
