@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::Result;
 use crate::acl::{AclEntry, FsAction};
 use crate::namenode::proxy::NameServiceProxy;
+use crate::proto::common;
 use crate::proto::hdfs::{
     self, DataEncryptionKeyProto, FsServerDefaultsProto, GetDataEncryptionKeyResponseProto,
     acl_entry_proto::FsActionProto,
@@ -63,6 +64,22 @@ impl NamenodeProtocol {
     {
         debug!("{} request: {:?}", method_name, message);
 
+        let decoded = self.call_inner(method_name, message, write).await?;
+        debug!("{method_name} response: {decoded:?}");
+        Ok(decoded)
+    }
+
+    /// Sends an RPC and decodes the response without logging the payload.
+    async fn call_inner<Req, Res>(
+        &self,
+        method_name: &'static str,
+        message: Req,
+        write: bool,
+    ) -> Result<Res>
+    where
+        Req: Message,
+        Res: Message + Default,
+    {
         let response = self
             .proxy
             .call(
@@ -71,11 +88,39 @@ impl NamenodeProtocol {
                 write,
             )
             .await?;
+        Ok(Res::decode_length_delimited(response)?)
+    }
 
-        let decoded = Res::decode_length_delimited(response)?;
-        debug!("{} response: {:?}", method_name, decoded);
+    /// The service name of delegation tokens issued by this NameNode or name service.
+    pub(crate) fn token_service(&self) -> &str {
+        self.proxy.token_service()
+    }
 
-        Ok(decoded)
+    pub(crate) async fn get_delegation_token(
+        &self,
+        renewer: &str,
+    ) -> Result<common::GetDelegationTokenResponseProto> {
+        let message = common::GetDelegationTokenRequestProto {
+            renewer: renewer.to_string(),
+        };
+        self.call_inner("getDelegationToken", message, true).await
+    }
+
+    pub(crate) async fn renew_delegation_token(
+        &self,
+        token: common::TokenProto,
+    ) -> Result<common::RenewDelegationTokenResponseProto> {
+        let message = common::RenewDelegationTokenRequestProto { token };
+        self.call_inner("renewDelegationToken", message, true).await
+    }
+
+    pub(crate) async fn cancel_delegation_token(
+        &self,
+        token: common::TokenProto,
+    ) -> Result<common::CancelDelegationTokenResponseProto> {
+        let message = common::CancelDelegationTokenRequestProto { token };
+        self.call_inner("cancelDelegationToken", message, true)
+            .await
     }
 
     pub(crate) async fn get_file_info(&self, src: &str) -> Result<hdfs::GetFileInfoResponseProto> {

@@ -39,6 +39,7 @@ Here is a list of currently supported and unsupported but possible future featur
 
 - [x] Kerberos authentication (GSSAPI SASL support) (requires libgssapi_krb5, see below)
 - [x] Token authentication (DIGEST-MD5 SASL support)
+- [x] HDFS delegation token issuance, renewal and cancellation, and Hadoop credentials files (Rust)
 - [x] NameNode SASL connection
 - [x] DataNode SASL connection
 - [x] DataNode data transfer encryption
