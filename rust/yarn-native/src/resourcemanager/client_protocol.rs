@@ -237,7 +237,7 @@ impl ApplicationClientProtocol {
     ) -> Result<common::GetDelegationTokenResponseProto> {
         let message = common::GetDelegationTokenRequestProto { renewer };
         self.proxy
-            .call_message("getDelegationToken", message, false)
+            .call_message("getDelegationToken", message, true)
             .await
     }
 
@@ -247,7 +247,7 @@ impl ApplicationClientProtocol {
     ) -> Result<common::RenewDelegationTokenResponseProto> {
         let message = common::RenewDelegationTokenRequestProto { token };
         self.proxy
-            .call_message("renewDelegationToken", message, false)
+            .call_message("renewDelegationToken", message, true)
             .await
     }
 
@@ -257,7 +257,7 @@ impl ApplicationClientProtocol {
     ) -> Result<common::CancelDelegationTokenResponseProto> {
         let message = common::CancelDelegationTokenRequestProto { token };
         self.proxy
-            .call_message("cancelDelegationToken", message, false)
+            .call_message("cancelDelegationToken", message, true)
             .await
     }
 }

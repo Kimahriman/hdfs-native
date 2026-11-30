@@ -110,10 +110,16 @@ impl Configuration {
             .get(CLIENT_FAILOVER_MAX_ATTEMPTS)
             .and_then(|value| value.trim().parse::<i64>().ok())
         {
-            if value < 0 {
-                return Ok(u32::MAX);
+            // -1 means not set, so the attempts follow from the connect max-wait, as in Hadoop
+            if value == -1 {
+                // fall through
+            } else if value < -1 {
+                return Err(YarnError::InvalidArgument(format!(
+                    "{CLIENT_FAILOVER_MAX_ATTEMPTS} must be -1 or a non-negative number"
+                )));
+            } else {
+                return Ok((value as u64).min(u64::from(u32::MAX)) as u32);
             }
-            return Ok((value as u64).min(u64::from(u32::MAX)) as u32);
         }
 
         let max_wait = self
@@ -145,13 +151,13 @@ impl Configuration {
     }
 
     pub(crate) fn failover_sleep_max_ms(&self) -> u64 {
-        let max = self
-            .get_u64_option(CLIENT_FAILOVER_SLEEP_MAX_MS)
-            .unwrap_or_else(|| self.rm_connect_retry_interval_ms());
-        if self.get_boolean(RM_HA_ENABLED, false) {
-            max.max(self.failover_sleep_base_ms())
-        } else {
-            max
+        // An explicit cap is the cap. Only the default is raised to the base delay for HA.
+        match self.get_u64_option(CLIENT_FAILOVER_SLEEP_MAX_MS) {
+            Some(max) => max,
+            None if self.get_boolean(RM_HA_ENABLED, false) => self
+                .rm_connect_retry_interval_ms()
+                .max(self.failover_sleep_base_ms()),
+            None => self.rm_connect_retry_interval_ms(),
         }
     }
 
@@ -380,7 +386,13 @@ mod tests {
             ])
             .failover_max_attempts()
             .unwrap(),
-            u32::MAX
+            // -1 means not set, so the default max-wait of 15 minutes at 30s intervals applies
+            30
+        );
+        assert!(
+            config(&[(CLIENT_FAILOVER_MAX_ATTEMPTS, "-2")])
+                .failover_max_attempts()
+                .is_err()
         );
 
         let overrides = config(&[

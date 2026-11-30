@@ -72,10 +72,13 @@ impl Drop for DefaultRuntime {
 /// Waits for `duration` on the runtime of `handle`, so the timer works when the caller isn't
 /// in a Tokio runtime, as when the client created its own.
 pub(crate) async fn sleep_on(handle: &Handle, duration: Duration) {
-    // The timer is created on the runtime that drives it, not on the caller's
-    let _ = handle
-        .spawn(async move { tokio::time::sleep(duration).await })
-        .await;
+    // The timer is created on the runtime that drives it, not on the caller's. Creating the sleep
+    // inside the runtime's context means no task is spawned, so dropping this future cancels it.
+    let sleep = {
+        let _runtime = handle.enter();
+        tokio::time::sleep(duration)
+    };
+    sleep.await;
 }
 
 impl RuntimeHolder {
@@ -222,13 +225,13 @@ macro_rules! client_options_methods {
 /// # Examples
 ///
 /// Create a client to the ResourceManager in the default configs
-/// ```rust
+/// ```rust,no_run
 /// # use yarn_native::YarnClientBuilder;
 /// let client = YarnClientBuilder::new().build().unwrap();
 /// ```
 ///
 /// Create a client to a specific ResourceManager
-/// ```rust
+/// ```rust,no_run
 /// # use yarn_native::YarnClientBuilder;
 /// let client = YarnClientBuilder::new()
 ///     .with_config(vec![("yarn.resourcemanager.address", "rm.example.com:8032")])

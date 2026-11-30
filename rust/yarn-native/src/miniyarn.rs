@@ -53,7 +53,6 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub struct MiniYarn {
     resource_manager_addresses: Vec<String>,
     features: Vec<YarnFeatures>,
-    _cluster_lock: std::sync::MutexGuard<'static, ()>,
     process: Child,
     stdout_thread: Option<thread::JoinHandle<()>>,
     work_dir: tempfile::TempDir,
@@ -69,7 +68,7 @@ impl MiniYarn {
 
     /// Start a cluster with the given features, such as two ResourceManagers for HA.
     pub fn with_features(features: &[YarnFeatures]) -> Result<Self> {
-        let cluster_lock = CLUSTER_LOCK
+        let _cluster_lock = CLUSTER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mvn = which::which("mvn").map_err(|error| {
@@ -188,7 +187,6 @@ impl MiniYarn {
         Ok(Self {
             resource_manager_addresses,
             features: features.to_vec(),
-            _cluster_lock: cluster_lock,
             process,
             stdout_thread: Some(stdout_thread),
             work_dir,

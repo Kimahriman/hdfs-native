@@ -27,6 +27,8 @@ const SASL_CALL_ID: i32 = -33;
 /// Largest SASL response accepted, matching Hadoop's default `ipc.maximum.response.length`.
 /// The length prefix comes from the peer before it has authenticated, so it must be bounded.
 pub(crate) const MAX_SASL_RESPONSE_LENGTH: usize = 128 * 1024 * 1024;
+/// Largest handshake message accepted before authentication completes
+const MAX_HANDSHAKE_LENGTH: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthMethod {
     Simple,
@@ -82,6 +84,7 @@ pub(crate) async fn negotiate_sasl_session(
     effective_user: Option<String>,
     auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
     token: Option<Token>,
+    explicit_token: bool,
     sasl: bool,
     handle: Handle,
     server_principal: Option<String>,
@@ -108,6 +111,7 @@ pub(crate) async fn negotiate_sasl_session(
     writer.send_sasl_message(&rpc_sasl).await?;
 
     let mut done = false;
+    let mut negotiated = false;
     let mut session: Option<Box<dyn SaslSession>> = None;
     while !done {
         let mut response: Option<RpcSaslProto> = None;
@@ -118,6 +122,14 @@ pub(crate) async fn negotiate_sasl_session(
         })?;
         match state {
             SaslState::Negotiate => {
+                // A second offer would replace the mechanism in progress, and with it the check
+                // that the server proved its identity
+                if negotiated {
+                    return Err(HdfsError::SASLError(
+                        "The server sent SASL negotiation twice".to_string(),
+                    ));
+                }
+                negotiated = true;
                 let auths = std::mem::take(&mut message.auths);
                 let effective_user = effective_user.clone();
                 let auth = auth.clone();
@@ -214,9 +226,11 @@ pub(crate) async fn negotiate_sasl_session(
     // client is configured for secure authentication, like in Hadoop's Java client, or when the
     // caller supplied a token: the services that take one, such as YARN's ApplicationMaster and
     // NodeManager endpoints, never accept simple authentication.
+    // A connection given its own token is to a service that issues tokens, which never accept
+    // SIMPLE, so the fallback setting does not apply to it
     if session.is_none()
         && (security_enabled || token_present)
-        && !config.ipc_client_fallback_to_simple_auth_allowed()
+        && (explicit_token || !config.ipc_client_fallback_to_simple_auth_allowed())
     {
         return Err(HdfsError::SASLError(
             "The server only accepts SIMPLE authentication from this client, but the client is \
@@ -312,7 +326,7 @@ async fn step_session(
     handle: &Handle,
 ) -> Result<(Vec<u8>, bool)> {
     let session = session_slot.take().ok_or_else(|| {
-        HdfsError::OperationFailed("SASL session missing during negotiation".to_string())
+        HdfsError::SASLError("SASL session missing during negotiation".to_string())
     })?;
     let token = token.map(<[u8]>::to_vec);
     let (returned_session, result) = run_blocking(handle, move || {
@@ -358,48 +372,42 @@ fn select_method(
     server_principal: Option<&str>,
     protections: &[RpcProtection],
 ) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
-    let mut simple = None;
-    for auth in auths {
-        let method = AuthMethod::parse(&auth.method);
-        match method {
-            Some(AuthMethod::Simple) if valid_mechanism(auth, AuthMethod::Simple) => {
-                simple.get_or_insert(auth);
+    let offered = |method: AuthMethod| {
+        auths.iter().filter(move |auth| {
+            AuthMethod::parse(&auth.method) == Some(method) && valid_mechanism(auth, method)
+        })
+    };
+
+    // A token is what a client in a container holds, so it wins over Kerberos whatever order the
+    // server lists them in, as in Hadoop's UserGroupInformation
+    if let (Some(token), Some(auth)) = (token.as_ref(), offered(AuthMethod::Token).next()) {
+        let session = DigestSaslSession::from_token(
+            auth.protocol().to_string(),
+            auth.server_id().to_string(),
+            token,
+        )
+        .with_protections(protections.to_vec());
+        return Ok((auth.clone(), Some(Box::new(session))));
+    }
+
+    // Without Hadoop security the client has no Kerberos credentials to offer
+    if let (true, Some(target)) = (security_enabled, server_principal) {
+        for auth in offered(AuthMethod::Kerberos) {
+            // Without a usable Kerberos credential, another offer may still work
+            match GssapiSession::new(
+                target,
+                effective_user.clone(),
+                client_auth.clone(),
+                protections.to_vec(),
+            ) {
+                Ok(session) => return Ok((auth.clone(), Some(Box::new(session)))),
+                Err(error) => log::debug!("Kerberos is not usable here: {error:?}"),
             }
-            // Without Hadoop security the client has no Kerberos credentials to offer
-            Some(AuthMethod::Kerberos)
-                if security_enabled && valid_mechanism(auth, AuthMethod::Kerberos) =>
-            {
-                // The server must prove it holds the principal the client expects. What the
-                // server advertises is not trusted to choose it.
-                let target = server_principal.ok_or_else(|| {
-                    HdfsError::SASLError(
-                        "Kerberos authentication needs the server's principal, which is not configured"
-                            .to_string(),
-                    )
-                })?;
-                let session = GssapiSession::new(
-                    target,
-                    effective_user,
-                    client_auth.clone(),
-                    protections.to_vec(),
-                )?;
-                return Ok((auth.clone(), Some(Box::new(session))));
-            }
-            Some(AuthMethod::Token) if valid_mechanism(auth, AuthMethod::Token) => {
-                if let Some(token) = token.as_ref() {
-                    let session = DigestSaslSession::from_token(
-                        auth.protocol().to_string(),
-                        auth.server_id().to_string(),
-                        token,
-                    )
-                    .with_protections(protections.to_vec());
-                    return Ok((auth.clone(), Some(Box::new(session))));
-                }
-            }
-            _ => (),
         }
     }
-    match simple {
+
+    // SIMPLE is only used when nothing else is offered and usable
+    match offered(AuthMethod::Simple).next() {
         Some(auth) => Ok((auth.clone(), None)),
         None => Err(HdfsError::NoSASLMechanism),
     }
@@ -429,9 +437,16 @@ impl SaslReader {
         self.stream.read_exact(&mut buf).await?;
 
         let msg_length = u32::from_be_bytes(buf) as usize;
-        if msg_length > MAX_SASL_RESPONSE_LENGTH {
+        // Before authentication only small handshake messages are expected. Wrapped responses
+        // only follow authentication, so only they may be large.
+        let limit = if self.session.is_some() {
+            MAX_SASL_RESPONSE_LENGTH
+        } else {
+            MAX_HANDSHAKE_LENGTH
+        };
+        if msg_length > limit {
             return Err(HdfsError::SASLError(format!(
-                "server sent a {msg_length} byte SASL response, over the {MAX_SASL_RESPONSE_LENGTH} byte limit"
+                "server sent a {msg_length} byte SASL message, over the {limit} byte limit"
             )));
         }
 
@@ -480,6 +495,12 @@ impl SaslReader {
                     }
 
                     let decoded = session.lock().unwrap().decode(response.token())?;
+                    // An empty message makes no progress, so it would never satisfy the read
+                    if decoded.is_empty() {
+                        return Err(HdfsError::SASLError(
+                            "server sent an empty wrapped message".to_string(),
+                        ));
+                    }
                     self.buffer = Bytes::from(decoded)
                 }
                 let copy_len = usize::min(bytes_remaining, self.buffer.remaining());
@@ -531,7 +552,9 @@ impl SaslWriter {
 
         let header_buf = Self::create_request_header().encode_length_delimited_to_vec();
         let message_buf = message.encode_length_delimited_to_vec();
-        let size = (header_buf.len() + message_buf.len()) as u32;
+        let size = u32::try_from(header_buf.len() + message_buf.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "SASL message is too large")
+        })?;
 
         self.stream.write_all(&size.to_be_bytes()).await?;
         self.stream.write_all(&header_buf).await?;
@@ -775,8 +798,9 @@ mod tests {
         )
         .err()
         .unwrap();
+        // Kerberos without a configured principal is not usable, so nothing else is offered
         assert!(
-            matches!(error, crate::HadoopError::SASLError(_)),
+            matches!(error, crate::HadoopError::NoSASLMechanism),
             "{error:?}"
         );
     }

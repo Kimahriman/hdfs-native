@@ -61,7 +61,11 @@ async fn connect(addr: &str, config: &Configuration, handle: &Handle) -> Result<
             connect_with_timeout(&addr, timeout, connect).await
         })
         .await
-        .unwrap()?;
+        .map_err(|error| {
+            HadoopError::IOError(std::io::Error::other(format!(
+                "connect task failed: {error}"
+            )))
+        })??;
     stream.set_nodelay(true)?;
 
     let sf = SockRef::from(&stream);
@@ -225,6 +229,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         let token_services: Vec<String> = std::iter::once(options.token_service.to_owned())
             .chain(token_service_aliases.iter().cloned())
             .collect();
+        let supplied_token = options.token.is_some();
         let resolve = {
             let supplied = options.token.clone();
             let use_token_file = options.auth.is_none();
@@ -264,6 +269,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         stream.write_all(&[0u8]).await?;
         // Auth protocol
         let sasl = needs_sasl(config.security_enabled(), token.as_ref());
+        let explicit_token = supplied_token;
         if sasl {
             stream.write_all(&(-33i8).to_be_bytes()).await?;
         } else {
@@ -276,6 +282,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
             options.effective_user,
             options.auth,
             token,
+            explicit_token,
             sasl,
             handle.clone(),
             options.server_principal,
@@ -359,8 +366,10 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         Ok(listener)
     }
 
+    /// Call IDs stay non-negative. Negative IDs are reserved for connection-level messages, such
+    /// as SASL (-33) and the connection context (-3).
     fn get_next_call_id(&self) -> i32 {
-        self.next_call_id.fetch_add(1, Ordering::SeqCst)
+        self.next_call_id.fetch_add(1, Ordering::SeqCst) & i32::MAX
     }
 
     fn get_connection_header(
@@ -405,13 +414,16 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.listener
-            .as_ref()
-            .is_some_and(|handle| !handle.is_finished())
+        // A sender that stopped can't send requests, even if the socket still reads
+        !self.sender.is_closed()
+            && self
+                .listener
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
     }
 
     async fn write_messages(&self, messages: &[&[u8]]) -> Result<()> {
-        let _ = self.sender.send(encode_messages(messages)).await;
+        let _ = self.sender.send(encode_messages(messages)?).await;
 
         Ok(())
     }
@@ -445,6 +457,8 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         let handle = self.handle.clone();
 
         async move {
+            // A request that can't be framed fails the call, and nothing is sent
+            let request = request?;
             let (response_sender, receiver) = oneshot::channel::<Result<Bytes>>();
             {
                 let mut map = call_map.lock().unwrap();
@@ -489,14 +503,36 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
     }
 }
 
-fn encode_messages(messages: &[&[u8]]) -> Vec<u8> {
-    let size: u32 = messages.iter().map(|message| message.len() as u32).sum();
-    let mut buf = Vec::with_capacity(size as usize + 4);
-    buf.extend(size.to_be_bytes());
+/// Largest request accepted, matching Hadoop's default `ipc.maximum.data.length`
+const MAX_REQUEST_LENGTH: usize = 64 * 1024 * 1024;
+
+/// Frames messages with their total length. The total is checked, so a request too large for the
+/// 4-byte length prefix is an error, not a truncated or misframed request.
+fn encode_messages(messages: &[&[u8]]) -> Result<Vec<u8>> {
+    let size = messages
+        .iter()
+        .try_fold(0usize, |total, message| total.checked_add(message.len()))
+        .filter(|total| *total <= MAX_REQUEST_LENGTH)
+        .ok_or_else(|| {
+            HadoopError::InvalidArgument(format!(
+                "RPC request is larger than the {MAX_REQUEST_LENGTH} byte limit"
+            ))
+        })?;
+    let mut buf = Vec::with_capacity(size + 4);
+    buf.extend((size as u32).to_be_bytes());
     for message in messages {
         buf.extend(*message);
     }
-    buf
+    Ok(buf)
+}
+
+impl<C: RpcAlignmentContext> Drop for RpcConnection<C> {
+    fn drop(&mut self) {
+        // Stop reading from the socket once nothing can use the connection
+        if let Some(listener) = self.listener.take() {
+            listener.abort();
+        }
+    }
 }
 
 struct RpcListener<C: RpcAlignmentContext> {
@@ -1021,7 +1057,7 @@ mod tests {
             "{error:?}"
         );
 
-        // Unless fallback is explicitly allowed
+        // Fallback allowed in the configuration does not apply to a connection given a token
         let fallback = Configuration::new(
             None,
             Some(HashMap::from([(
@@ -1030,13 +1066,20 @@ mod tests {
             )])),
         )
         .unwrap();
-        runtime
+        // Not even when fallback is allowed: a token is only ever held by a service that issues
+        // tokens, and those never accept SIMPLE
+        let error = runtime
             .block_on(async {
                 let url = simple_only_server().await;
                 RpcConnection::<()>::connect(&url, options(), None, &fallback, runtime.handle())
                     .await
             })
+            .err()
             .unwrap();
+        assert!(
+            matches!(error, crate::HadoopError::SASLError(_)),
+            "{error:?}"
+        );
     }
 
     /// A server that offers TOKEN/DIGEST-MD5, then reports success without sending `rspauth`,

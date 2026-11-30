@@ -213,7 +213,10 @@ impl ProxyConnection {
                 .map_err(YarnError::from)
             {
                 Ok(bytes) => return Ok(bytes),
-                Err(YarnError::IOError(error)) if !write && attempt == 0 => {
+                Err(YarnError::IOError(error))
+                    if (!write || error.kind() == std::io::ErrorKind::NotConnected)
+                        && attempt == 0 =>
+                {
                     warn!("IO error on YARN RPC call, retrying: {error:?}");
                     // Drop only the connection that failed. Other calls that failed on it may
                     // already have reconnected, and that new connection is still good.

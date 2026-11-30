@@ -210,7 +210,9 @@ impl ProxyConnection {
                 Ok(bytes) => return Ok(bytes),
                 // An ambiguous response can be retried for reads, but retrying a write could
                 // replay a mutation that the NameNode already committed.
-                Err(HdfsError::IOError(ref e)) if !write && attempt == 0 => {
+                Err(HdfsError::IOError(ref e))
+                    if (!write || e.kind() == std::io::ErrorKind::NotConnected) && attempt == 0 =>
+                {
                     warn!("IO error on RPC call, retrying: {:?}", e);
                     // Drop only the connection that failed. Other calls that failed on it may
                     // already have reconnected, and that new connection is still good.
@@ -655,10 +657,11 @@ impl NameServiceProxy {
                             failovers / num_proxies - 1,
                         );
                         // Spawned on the client's runtime, so the timer works from any caller
-                        let _ = self.proxy_connections[0]
-                            .handle
-                            .spawn(async move { tokio::time::sleep(delay).await })
-                            .await;
+                        let sleep = {
+                            let _runtime = self.proxy_connections[0].handle.enter();
+                            tokio::time::sleep(delay)
+                        };
+                        sleep.await;
                     }
 
                     proxy_index = (proxy_index + 1) % self.proxy_connections.len();

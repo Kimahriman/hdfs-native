@@ -7,13 +7,13 @@
 //! # Usage
 //!
 //! Create a client to the ResourceManager in the default configs
-//! ```rust
+//! ```rust,no_run
 //! use yarn_native::YarnClientBuilder;
 //! let client = YarnClientBuilder::new().build().unwrap();
 //! ```
 //!
 //! Create a client for ResourceManager HA
-//! ```rust
+//! ```rust,no_run
 //! use yarn_native::YarnClientBuilder;
 //! let client = YarnClientBuilder::new()
 //!     .with_config(vec![
