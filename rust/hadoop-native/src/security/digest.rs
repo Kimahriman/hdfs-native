@@ -540,6 +540,10 @@ impl DigestSaslSession {
 }
 
 impl SaslSession for DigestSaslSession {
+    fn is_complete(&self) -> bool {
+        matches!(self.state, DigestState::Completed(_))
+    }
+
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, DigestState::Errored) {
             DigestState::Pending => {

@@ -44,11 +44,25 @@ pub trait SaslSession: Send + Sync {
 
     fn has_security_layer(&self) -> bool;
 
+    /// Whether the mechanism finished, including authenticating the server where it does so.
+    fn is_complete(&self) -> bool;
+
     fn encode(&mut self, buf: &[u8]) -> Result<Vec<u8>>;
 
     fn decode(&mut self, buf: &[u8]) -> Result<Vec<u8>>;
 
     fn get_user_info(&self) -> Result<UserInfo>;
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Describes a SASL message without its payload, which can carry credentials or wrapped data.
+fn sasl_summary(message: &RpcSaslProto) -> String {
+    format!(
+        "state={:?}, auths={}, token_length={:?}",
+        SaslState::try_from(message.state).ok(),
+        message.auths.len(),
+        message.token.as_ref().map(Vec::len),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -85,7 +99,7 @@ pub(crate) async fn negotiate_sasl_session(
     while !done {
         let mut response: Option<RpcSaslProto> = None;
         let mut message = reader.read_response().await?;
-        debug!("Handling SASL message: {:?}", message);
+        debug!("Handling SASL message: {}", sasl_summary(&message));
         match SaslState::try_from(message.state).unwrap() {
             SaslState::Negotiate => {
                 let auths = std::mem::take(&mut message.auths);
@@ -158,9 +172,19 @@ pub(crate) async fn negotiate_sasl_session(
         }
 
         if let Some(r) = response {
-            debug!("Sending SASL response {:?}", r);
+            debug!("Sending SASL response: {}", sasl_summary(&r));
             writer.send_sasl_message(&r).await?;
         }
+    }
+
+    // A mechanism that hasn't finished, such as DIGEST-MD5 without the server's rspauth, has not
+    // authenticated the server, so its session must not be used.
+    if let Some(session) = session.as_ref()
+        && !session.is_complete()
+    {
+        return Err(HdfsError::SASLError(
+            "The server reported SASL success before authentication completed".to_string(),
+        ));
     }
 
     // No session means the server asked for simple authentication. That is a downgrade when the
@@ -401,7 +425,8 @@ impl SaslWriter {
     }
 
     async fn send_sasl_message(&mut self, message: &RpcSaslProto) -> io::Result<()> {
-        debug!("Sending SASL message {:?}", message);
+        // The message can carry credentials or wrapped RPC data, so only log its shape
+        debug!("Sending SASL message: {}", sasl_summary(message));
 
         let header_buf = Self::create_request_header().encode_length_delimited_to_vec();
         let message_buf = message.encode_length_delimited_to_vec();

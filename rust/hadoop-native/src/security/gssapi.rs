@@ -828,6 +828,10 @@ impl SpnegoSession {
 }
 
 impl SaslSession for GssapiSession {
+    fn is_complete(&self) -> bool {
+        matches!(self.state, GssapiState::Completed(_))
+    }
+
     fn step(&mut self, token: Option<&[u8]>) -> crate::Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, GssapiState::Errored) {
             GssapiState::Pending(mut ctx) => {
