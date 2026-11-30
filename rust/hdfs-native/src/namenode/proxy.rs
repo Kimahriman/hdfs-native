@@ -40,6 +40,8 @@ const INVALID_TOKEN_EXCEPTION: &str = "org.apache.hadoop.security.token.SecretMa
 #[derive(Debug)]
 struct ProxyConnection {
     url: String,
+    /// The principal this NameNode must prove it holds, from `dfs.namenode.kerberos.principal`
+    server_principal: Option<String>,
     inner: Arc<tokio::sync::Mutex<Option<Arc<RpcConnection<AlignmentContext>>>>>,
     alignment_context: Option<Arc<Mutex<AlignmentContext>>>,
     /// `ha-hdfs:<nameservice>` when this NameNode belongs to a logical name service
@@ -103,8 +105,17 @@ impl ProxyConnection {
         config: Arc<Configuration>,
         handle: Handle,
     ) -> Self {
+        let server_principal = config
+            .get("dfs.namenode.kerberos.principal")
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .map(|pattern| {
+                let host = url.rsplit_once(':').map_or(url.as_str(), |(host, _)| host);
+                hadoop_native::security::server_principal(pattern, host)
+            });
         ProxyConnection {
             url,
+            server_principal,
             inner: Arc::new(tokio::sync::Mutex::new(None)),
             alignment_context,
             logical_token_service,
@@ -163,6 +174,7 @@ impl ProxyConnection {
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
                                     token: None,
+                                    server_principal: self.server_principal.clone(),
                                 },
                                 &token_services.aliases,
                                 self.alignment_context.clone(),
@@ -645,7 +657,7 @@ impl NameServiceProxy {
                         // Spawned on the client's runtime, so the timer works from any caller
                         let _ = self.proxy_connections[0]
                             .handle
-                            .spawn(tokio::time::sleep(delay))
+                            .spawn(async move { tokio::time::sleep(delay).await })
                             .await;
                     }
 

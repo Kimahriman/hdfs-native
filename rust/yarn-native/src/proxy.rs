@@ -79,6 +79,8 @@ impl RpcProtocol {
 #[derive(Debug)]
 struct ProxyConnection {
     address: String,
+    /// The principal this ResourceManager must prove it holds, from `yarn.resourcemanager.principal`
+    server_principal: Option<String>,
     /// This endpoint's own token service, as tokens issued by it name it
     endpoint_service: String,
     inner: tokio::sync::Mutex<Option<Arc<RpcConnection<()>>>>,
@@ -152,8 +154,10 @@ impl ProxyConnection {
                 token_service_aliases.push(candidate);
             }
         }
+        let server_principal = config.server_principal_for(&address);
         Self {
             address,
+            server_principal,
             endpoint_service,
             inner: tokio::sync::Mutex::new(None),
             rpc_protocol,
@@ -187,6 +191,7 @@ impl ProxyConnection {
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
                                     token: None,
+                                    server_principal: self.server_principal.clone(),
                                 },
                                 &self.token_service_aliases,
                                 None,
@@ -237,8 +242,8 @@ impl ProxyConnection {
 pub struct YarnProxy {
     connections: Vec<ProxyConnection>,
     current_active: AtomicUsize,
-    /// Probes allowed in total: each attempt is a pass over every endpoint
-    max_probes: u32,
+    /// Endpoint transitions allowed after a failed call, as Hadoop's RMProxy counts failovers
+    max_failovers: u32,
     failover_sleep_base_ms: u64,
     failover_sleep_max_ms: u64,
     handle: Handle,
@@ -313,17 +318,15 @@ impl YarnProxy {
             })
             .collect();
 
-        // Try every endpoint at least once, even when the configured attempts are fewer
-        let passes = config
+        // Every other endpoint is tried at least once, even when the configured attempts are fewer
+        let max_failovers = config
             .failover_max_attempts()?
-            .max(connections.len().saturating_sub(1) as u32)
-            .max(1);
-        let max_probes = passes.saturating_mul(connections.len() as u32);
+            .max(connections.len().saturating_sub(1) as u32);
 
         Ok(Self {
             connections,
             current_active: AtomicUsize::new(0),
-            max_probes,
+            max_failovers,
             failover_sleep_base_ms: config.failover_sleep_base_ms(),
             failover_sleep_max_ms: config.failover_sleep_max_ms(),
             handle,
@@ -395,7 +398,7 @@ impl YarnProxy {
                 Err(error) if write && !is_safe_write_failover_error(&error) => {
                     return Err(error.into_error());
                 }
-                Err(error) if failovers >= self.max_probes => {
+                Err(error) if failovers >= self.max_failovers => {
                     return Err(error.into_error());
                 }
                 Err(error) => {
@@ -610,7 +613,7 @@ mod tests {
             .unwrap();
 
             // Each of the two endpoints is tried at least once
-            assert_eq!(proxy.max_probes, 2);
+            assert_eq!(proxy.max_failovers, 1);
         });
     }
 

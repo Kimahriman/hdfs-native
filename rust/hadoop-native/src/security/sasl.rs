@@ -7,6 +7,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
+    runtime::Handle,
 };
 
 use crate::config::Configuration;
@@ -18,6 +19,7 @@ use crate::proto::common::{
 use crate::security::DigestSaslSession;
 use crate::{HadoopError as HdfsError, Result};
 
+use super::RpcProtection;
 use super::gssapi::GssapiSession;
 use super::user::{Token, User, UserInfo};
 
@@ -45,6 +47,9 @@ impl AuthMethod {
 pub trait SaslSession: Send + Sync {
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)>;
 
+    /// The protection the negotiated mechanism gives the connection's RPCs.
+    fn protection(&self) -> RpcProtection;
+
     fn has_security_layer(&self) -> bool;
 
     /// Whether the mechanism finished, including authenticating the server where it does so.
@@ -70,6 +75,7 @@ fn sasl_summary(message: &RpcSaslProto) -> String {
 
 /// Negotiates SASL on a connection whose header announced SASL. `token` is the token resolved
 /// for this connection, so the same credential decides both the header and the mechanism.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn negotiate_sasl_session(
     stream: TcpStream,
     config: &Configuration,
@@ -77,6 +83,8 @@ pub(crate) async fn negotiate_sasl_session(
     auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
     token: Option<Token>,
     sasl: bool,
+    handle: Handle,
+    server_principal: Option<String>,
 ) -> Result<(UserInfo, SaslReader, SaslWriter)> {
     let (reader, writer) = stream.into_split();
     let mut reader = SaslReader::new(reader);
@@ -88,6 +96,9 @@ pub(crate) async fn negotiate_sasl_session(
     if !sasl {
         return Ok((User::get_simple_user(effective_user), reader, writer));
     }
+
+    // Checked before any mechanism is chosen, so a bad setting fails the connection
+    let protections = required_protections(config)?;
 
     let rpc_sasl = RpcSaslProto {
         state: SaslState::Negotiate as i32,
@@ -111,15 +122,26 @@ pub(crate) async fn negotiate_sasl_session(
                 let effective_user = effective_user.clone();
                 let auth = auth.clone();
                 let token = token.clone();
-                let (mut selected_auth, selected_session) = run_blocking(move || {
-                    select_method(&auths, effective_user, auth, token, security_enabled)
+                let server_principal = server_principal.clone();
+                let protections = protections.clone();
+                let (mut selected_auth, selected_session) = run_blocking(&handle, move || {
+                    select_method(
+                        &auths,
+                        effective_user,
+                        auth,
+                        token,
+                        security_enabled,
+                        server_principal.as_deref(),
+                        &protections,
+                    )
                 })
                 .await?;
                 session = selected_session;
 
                 let token = if session.is_some() {
                     let (token, finished) =
-                        step_session(&mut session, selected_auth.challenge.as_deref()).await?;
+                        step_session(&mut session, selected_auth.challenge.as_deref(), &handle)
+                            .await?;
                     if finished {
                         return Err(HdfsError::SASLError(
                             "SASL negotiation finished too soon".to_string(),
@@ -143,7 +165,8 @@ pub(crate) async fn negotiate_sasl_session(
                 response = Some(r);
             }
             SaslState::Challenge => {
-                let (token, _) = step_session(&mut session, message.token.as_deref()).await?;
+                let (token, _) =
+                    step_session(&mut session, message.token.as_deref(), &handle).await?;
 
                 let r = RpcSaslProto {
                     state: SaslState::Response as i32,
@@ -154,7 +177,8 @@ pub(crate) async fn negotiate_sasl_session(
             }
             SaslState::Success => {
                 if let Some(token) = message.token.as_ref() {
-                    let (_, finished) = step_session(&mut session, Some(token.as_slice())).await?;
+                    let (_, finished) =
+                        step_session(&mut session, Some(token.as_slice()), &handle).await?;
                     if !finished {
                         return Err(HdfsError::SASLError(
                             "Client not finished after server success".to_string(),
@@ -202,6 +226,16 @@ pub(crate) async fn negotiate_sasl_session(
         ));
     }
 
+    // The mechanism must give at least the protection the client is configured to accept
+    if let Some(session) = session.as_ref() {
+        let negotiated = session.protection();
+        if !protections.contains(&negotiated) {
+            return Err(HdfsError::SASLError(format!(
+                "The server protects RPCs with {negotiated:?}, which hadoop.rpc.protection does not allow"
+            )));
+        }
+    }
+
     let user_info = if let Some(session) = session.as_ref() {
         session.get_user_info()?
     } else {
@@ -219,6 +253,35 @@ pub(crate) async fn negotiate_sasl_session(
         writer.set_session(session);
     }
     Ok((user_info, reader, writer))
+}
+
+/// The protections a client accepts, from `hadoop.rpc.protection`. Like Hadoop, the default is
+/// authentication only.
+pub(crate) fn required_protections(config: &Configuration) -> Result<Vec<RpcProtection>> {
+    let value = config
+        .get("hadoop.rpc.protection")
+        .unwrap_or("authentication");
+    let mut protections = Vec::new();
+    for item in value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    {
+        protections.push(match item.to_ascii_lowercase().as_str() {
+            "authentication" => RpcProtection::Authentication,
+            "integrity" => RpcProtection::Integrity,
+            "privacy" => RpcProtection::Privacy,
+            other => {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "unknown hadoop.rpc.protection value {other:?}"
+                )));
+            }
+        });
+    }
+    if protections.is_empty() {
+        protections.push(RpcProtection::Authentication);
+    }
+    Ok(protections)
 }
 
 /// Whether a connection negotiates SASL rather than use simple authentication. Like Hadoop's Java
@@ -246,12 +309,13 @@ pub(crate) fn resolve_token(
 async fn step_session(
     session_slot: &mut Option<Box<dyn SaslSession>>,
     token: Option<&[u8]>,
+    handle: &Handle,
 ) -> Result<(Vec<u8>, bool)> {
     let session = session_slot.take().ok_or_else(|| {
         HdfsError::OperationFailed("SASL session missing during negotiation".to_string())
     })?;
     let token = token.map(<[u8]>::to_vec);
-    let (returned_session, result) = run_blocking(move || {
+    let (returned_session, result) = run_blocking(handle, move || {
         let mut session = session;
         let result = session.step(token.as_deref());
         Ok((session, result))
@@ -261,16 +325,15 @@ async fn step_session(
     result
 }
 
-async fn run_blocking<T, F>(operation: F) -> Result<T>
+/// Runs blocking work, such as Kerberos or digest computation, on the connection's runtime.
+async fn run_blocking<T, F>(handle: &Handle, operation: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|error| {
-            HdfsError::OperationFailed(format!("Blocking operation failed: {error}"))
-        })?
+    handle.spawn_blocking(operation).await.map_err(|error| {
+        HdfsError::OperationFailed(format!("Blocking operation failed: {error}"))
+    })?
 }
 
 /// Whether the mechanism the server names for `auth` is the one Hadoop uses for its method.
@@ -292,6 +355,8 @@ fn select_method(
     client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
     token: Option<Token>,
     security_enabled: bool,
+    server_principal: Option<&str>,
+    protections: &[RpcProtection],
 ) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
     let mut simple = None;
     for auth in auths {
@@ -304,11 +369,19 @@ fn select_method(
             Some(AuthMethod::Kerberos)
                 if security_enabled && valid_mechanism(auth, AuthMethod::Kerberos) =>
             {
+                // The server must prove it holds the principal the client expects. What the
+                // server advertises is not trusted to choose it.
+                let target = server_principal.ok_or_else(|| {
+                    HdfsError::SASLError(
+                        "Kerberos authentication needs the server's principal, which is not configured"
+                            .to_string(),
+                    )
+                })?;
                 let session = GssapiSession::new(
-                    auth.protocol(),
-                    auth.server_id(),
+                    target,
                     effective_user,
                     client_auth.clone(),
+                    protections.to_vec(),
                 )?;
                 return Ok((auth.clone(), Some(Box::new(session))));
             }
@@ -318,7 +391,8 @@ fn select_method(
                         auth.protocol().to_string(),
                         auth.server_id().to_string(),
                         token,
-                    );
+                    )
+                    .with_protections(protections.to_vec());
                     return Ok((auth.clone(), Some(Box::new(session))));
                 }
             }
@@ -506,6 +580,32 @@ mod tests {
     use crate::proto::common::rpc_sasl_proto::SaslAuth;
     use crate::security::user::Token;
 
+    /// Selects with the default protections and no configured server principal
+    fn select(
+        auths: &[SaslAuth],
+        effective_user: Option<String>,
+        client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
+        token: Option<Token>,
+        security_enabled: bool,
+    ) -> crate::Result<(
+        SaslAuth,
+        Option<Box<dyn crate::security::sasl::SaslSession>>,
+    )> {
+        select_method(
+            auths,
+            effective_user,
+            client_auth,
+            token,
+            security_enabled,
+            None,
+            &[
+                crate::security::RpcProtection::Authentication,
+                crate::security::RpcProtection::Integrity,
+                crate::security::RpcProtection::Privacy,
+            ],
+        )
+    }
+
     fn auth(method: &str, mechanism: &str) -> SaslAuth {
         SaslAuth {
             method: method.to_owned(),
@@ -545,7 +645,7 @@ mod tests {
 
     #[test]
     fn explicit_token_selects_token_auth() {
-        let (selected, session) = select_method(
+        let (selected, session) = select(
             &[auth("TOKEN", "DIGEST-MD5")],
             None,
             None,
@@ -564,8 +664,7 @@ mod tests {
             [auth("SIMPLE", ""), auth("TOKEN", "DIGEST-MD5")],
             [auth("TOKEN", "DIGEST-MD5"), auth("SIMPLE", "")],
         ] {
-            let (selected, session) =
-                select_method(&offer, None, None, Some(token()), false).unwrap();
+            let (selected, session) = select(&offer, None, None, Some(token()), false).unwrap();
             assert_eq!(selected.method, "TOKEN");
             assert!(session.is_some());
         }
@@ -573,15 +672,14 @@ mod tests {
 
     #[test]
     fn simple_is_only_selected_when_nothing_else_is_usable() {
-        let (selected, session) =
-            select_method(&[auth("SIMPLE", "")], None, None, None, false).unwrap();
+        let (selected, session) = select(&[auth("SIMPLE", "")], None, None, None, false).unwrap();
         assert_eq!(selected.method, "SIMPLE");
         assert!(session.is_none());
     }
 
     #[test]
     fn kerberos_is_skipped_when_security_is_disabled() {
-        let (selected, _) = select_method(
+        let (selected, _) = select(
             &[auth("KERBEROS", "GSSAPI"), auth("TOKEN", "DIGEST-MD5")],
             None,
             None,
@@ -596,7 +694,7 @@ mod tests {
     #[test]
     fn mechanisms_must_match_their_method() {
         // A TOKEN offer with a Kerberos mechanism is not one Hadoop would accept
-        let error = select_method(&[auth("TOKEN", "GSSAPI")], None, None, Some(token()), false)
+        let error = select(&[auth("TOKEN", "GSSAPI")], None, None, Some(token()), false)
             .err()
             .unwrap();
         assert!(matches!(error, crate::HadoopError::NoSASLMechanism));
@@ -604,7 +702,7 @@ mod tests {
 
     #[test]
     fn token_auth_without_a_token_has_no_mechanism() {
-        let error = select_method(&[auth("TOKEN", "DIGEST-MD5")], None, None, None, false)
+        let error = select(&[auth("TOKEN", "DIGEST-MD5")], None, None, None, false)
             .err()
             .unwrap();
 
@@ -614,5 +712,72 @@ mod tests {
     #[test]
     fn response_length_is_bounded() {
         assert_eq!(MAX_SASL_RESPONSE_LENGTH, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn protections_come_from_hadoop_rpc_protection() {
+        let default = Configuration::new(None, None).unwrap();
+        assert_eq!(
+            super::required_protections(&default).unwrap(),
+            vec![crate::security::RpcProtection::Authentication]
+        );
+
+        let privacy = Configuration::new(
+            None,
+            Some(HashMap::from([(
+                "hadoop.rpc.protection".to_owned(),
+                "integrity, privacy".to_owned(),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            super::required_protections(&privacy).unwrap(),
+            vec![
+                crate::security::RpcProtection::Integrity,
+                crate::security::RpcProtection::Privacy
+            ]
+        );
+
+        let invalid = Configuration::new(
+            None,
+            Some(HashMap::from([(
+                "hadoop.rpc.protection".to_owned(),
+                "secret".to_owned(),
+            )])),
+        )
+        .unwrap();
+        assert!(super::required_protections(&invalid).is_err());
+    }
+
+    #[test]
+    fn kerberos_targets_the_configured_principal() {
+        assert_eq!(
+            crate::security::server_principal("yarn/_HOST@EXAMPLE.COM", "RM1.example.com"),
+            "yarn/rm1.example.com@EXAMPLE.COM"
+        );
+        assert_eq!(
+            crate::security::server_principal("nn/nn1@EXAMPLE.COM", "nn1"),
+            "nn/nn1@EXAMPLE.COM"
+        );
+    }
+
+    #[test]
+    fn kerberos_needs_a_configured_principal() {
+        let kerberos = vec![auth("KERBEROS", "GSSAPI")];
+        let error = select_method(
+            &kerberos,
+            None,
+            None,
+            None,
+            true,
+            None,
+            &[crate::security::RpcProtection::Authentication],
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, crate::HadoopError::SASLError(_)),
+            "{error:?}"
+        );
     }
 }

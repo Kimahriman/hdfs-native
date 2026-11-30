@@ -9,9 +9,9 @@ use std::{ptr, slice};
 
 use crate::HadoopError as HdfsError;
 
-use super::ClientAuth;
 use super::sasl::SaslSession;
 use super::user::User;
+use super::{ClientAuth, RpcProtection};
 
 mod bindings {
     #![allow(warnings)]
@@ -731,6 +731,8 @@ fn display_status(status_value: u32, status_type: i32, mech_type: bindings::gss_
 
 #[derive(Debug)]
 pub(crate) struct GssapiSession {
+    /// The protections the client accepts
+    protections: Vec<RpcProtection>,
     state: GssapiState,
     effective_user: Option<String>,
 }
@@ -754,21 +756,23 @@ impl fmt::Debug for GssapiState {
 }
 
 impl GssapiSession {
+    /// Creates a session that authenticates the server as `target`, the server principal the
+    /// client expects. The server's own choice of principal is not trusted.
     pub(crate) fn new(
-        service: &str,
-        hostname: &str,
+        target: &str,
         effective_user: Option<String>,
         auth: Option<std::sync::Arc<ClientAuth>>,
+        protections: Vec<RpcProtection>,
     ) -> crate::Result<Self> {
-        let targ_name = format!("{service}@{hostname}");
-
-        let target = GssName::with_target(&targ_name)?;
+        // The configured principal is a full Kerberos name, not a host-based service name
+        let target = GssName::with_principal(target)?;
         let credential = match auth.as_deref().and_then(ClientAuth::credentials) {
             Some(credentials) => Some(GssCred::acquire(credentials)?),
             None => None,
         };
         let state = GssapiState::Pending(GssClientCtx::with_credential(target, credential));
         Ok(Self {
+            protections,
             state,
             effective_user,
         })
@@ -828,6 +832,14 @@ impl SpnegoSession {
 }
 
 impl SaslSession for GssapiSession {
+    fn protection(&self) -> RpcProtection {
+        match &self.state {
+            GssapiState::Completed((_, Some((_, true)))) => RpcProtection::Privacy,
+            GssapiState::Completed((_, Some((_, false)))) => RpcProtection::Integrity,
+            _ => RpcProtection::Authentication,
+        }
+    }
+
     fn is_complete(&self) -> bool {
         matches!(self.state, GssapiState::Completed(_))
     }
@@ -861,17 +873,25 @@ impl SaslSession for GssapiSession {
 
                 let supported_sec = unwrapped[0];
 
-                let (response, wrap) = if supported_sec & SecurityLayer::Confidentiality as u8 > 0 {
+                // The strongest layer the server supports that the client's protections allow
+                let allows = |protection: RpcProtection| self.protections.contains(&protection);
+                let (response, wrap) = if supported_sec & SecurityLayer::Confidentiality as u8 > 0
+                    && allows(RpcProtection::Privacy)
+                {
                     (
                         [SecurityLayer::Confidentiality as u8, 0xFF, 0xFF, 0xFF],
                         Some(true),
                     )
-                } else if supported_sec & SecurityLayer::Integrity as u8 > 0 {
+                } else if supported_sec & SecurityLayer::Integrity as u8 > 0
+                    && allows(RpcProtection::Integrity)
+                {
                     (
                         [SecurityLayer::Integrity as u8, 0xFF, 0xFF, 0xFF],
                         Some(false),
                     )
-                } else if supported_sec & SecurityLayer::None as u8 > 0 {
+                } else if supported_sec & SecurityLayer::None as u8 > 0
+                    && allows(RpcProtection::Authentication)
+                {
                     ([SecurityLayer::None as u8, 0x00, 0x00, 0x00], None)
                 } else {
                     return Err(HdfsError::SASLError(

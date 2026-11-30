@@ -11,6 +11,7 @@ pub const RM_ADDRESS: &str = "yarn.resourcemanager.address";
 pub const RM_HOSTNAME: &str = "yarn.resourcemanager.hostname";
 pub const RM_HA_ENABLED: &str = "yarn.resourcemanager.ha.enabled";
 pub const RM_HA_IDS: &str = "yarn.resourcemanager.ha.rm-ids";
+const RM_PRINCIPAL: &str = "yarn.resourcemanager.principal";
 const RM_CONNECT_MAX_WAIT_MS: &str = "yarn.resourcemanager.connect.max-wait.ms";
 const RM_CONNECT_RETRY_INTERVAL_MS: &str = "yarn.resourcemanager.connect.retry-interval.ms";
 pub const CLIENT_FAILOVER_MAX_ATTEMPTS: &str = "yarn.client.failover-max-attempts";
@@ -91,6 +92,17 @@ impl Configuration {
                 hostname_with_port(hostname, DEFAULT_RM_PORT)
             })
             .collect()
+    }
+
+    /// The Kerberos principal a ResourceManager at `address` must prove it holds, with `_HOST`
+    /// replaced by the address's host.
+    pub(crate) fn server_principal_for(&self, address: &str) -> Option<String> {
+        let pattern = self
+            .get(RM_PRINCIPAL)
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())?;
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+        Some(hadoop_native::security::server_principal(pattern, host))
     }
 
     pub(crate) fn failover_max_attempts(&self) -> Result<u32> {

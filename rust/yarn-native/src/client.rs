@@ -72,7 +72,10 @@ impl Drop for DefaultRuntime {
 /// Waits for `duration` on the runtime of `handle`, so the timer works when the caller isn't
 /// in a Tokio runtime, as when the client created its own.
 pub(crate) async fn sleep_on(handle: &Handle, duration: Duration) {
-    let _ = handle.spawn(tokio::time::sleep(duration)).await;
+    // The timer is created on the runtime that drives it, not on the caller's
+    let _ = handle
+        .spawn(async move { tokio::time::sleep(duration).await })
+        .await;
 }
 
 impl RuntimeHolder {

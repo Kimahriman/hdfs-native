@@ -8,6 +8,7 @@ const APPLICATION_NOT_FOUND_EXCEPTION: &str =
     "org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException";
 const APPLICATION_ATTEMPT_NOT_FOUND_EXCEPTION: &str =
     "org.apache.hadoop.yarn.exceptions.ApplicationAttemptNotFoundException";
+const YARN_EXCEPTION: &str = "org.apache.hadoop.yarn.exceptions.YarnException";
 const APPLICATION_MASTER_NOT_REGISTERED_EXCEPTION: &str =
     "org.apache.hadoop.yarn.exceptions.ApplicationMasterNotRegisteredException";
 
@@ -64,6 +65,7 @@ impl YarnError {
     /// Converts an exception the server raised for a call into its dedicated variant, or
     /// [`YarnError::RPCError`] when it has none.
     pub(crate) fn from_rpc_exception(exception: String, message: String) -> Self {
+        let (exception, message) = unwrap_yarn_exception(exception, message);
         match exception.as_str() {
             APPLICATION_NOT_FOUND_EXCEPTION | APPLICATION_ATTEMPT_NOT_FOUND_EXCEPTION => {
                 Self::ApplicationNotFound(message)
@@ -99,6 +101,24 @@ impl From<hadoop_native::HadoopError> for YarnError {
     }
 }
 
+/// Hadoop's `RPCUtil.getRemoteException` wraps a cause in a `YarnException` whose message is the
+/// cause's `toString()`, as `org.example.SomeException: message`. The wire then carries the
+/// wrapper's class, so the cause is recovered from the message, where it is the leading class.
+fn unwrap_yarn_exception(exception: String, message: String) -> (String, String) {
+    if exception != YARN_EXCEPTION {
+        return (exception, message);
+    }
+    let (cause, rest) = match message.split_once(':') {
+        Some((cause, rest)) => (cause.trim(), rest.trim()),
+        None => (message.trim(), ""),
+    };
+    if cause.starts_with("org.apache.hadoop.") && cause.ends_with("Exception") {
+        (cause.to_owned(), rest.to_owned())
+    } else {
+        (exception, message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::YarnError;
@@ -123,6 +143,26 @@ mod tests {
             error(super::ACCESS_CONTROL_EXCEPTION),
             YarnError::PermissionDenied(_)
         ));
+    }
+
+    #[test]
+    fn wrapped_causes_are_mapped() {
+        // An ACL denial on a kill comes wrapped in a YarnException
+        let error = YarnError::from_rpc_exception(
+            "org.apache.hadoop.yarn.exceptions.YarnException".to_owned(),
+            "org.apache.hadoop.security.AccessControlException: User bob cannot kill".to_owned(),
+        );
+        assert!(
+            matches!(&error, YarnError::PermissionDenied(message) if message == "User bob cannot kill"),
+            "{error:?}"
+        );
+
+        // A wrapper without a known cause stays a YarnException
+        let error = YarnError::from_rpc_exception(
+            "org.apache.hadoop.yarn.exceptions.YarnException".to_owned(),
+            "something else: failed".to_owned(),
+        );
+        assert!(matches!(error, YarnError::RPCError(class, _) if class.ends_with("YarnException")));
     }
 
     #[test]
