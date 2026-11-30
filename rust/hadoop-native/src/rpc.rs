@@ -19,7 +19,10 @@ use uuid::Uuid;
 use crate::config::Configuration;
 use crate::proto::common;
 use crate::proto::common::rpc_response_header_proto::RpcStatusProto;
-use crate::security::sasl::{SaslReader, SaslWriter, negotiate_sasl_session, use_sasl};
+use crate::security::sasl::{
+    MAX_SASL_RESPONSE_LENGTH, SaslReader, SaslWriter, needs_sasl, negotiate_sasl_session,
+    resolve_token,
+};
 use crate::security::user::{Token, UserInfo};
 use crate::{HadoopError, Result};
 
@@ -102,6 +105,15 @@ pub struct RpcConnectionOptions<'a> {
     pub token: Option<Token>,
 }
 
+/// The calls waiting for responses on a connection, until the connection closes.
+#[derive(Debug)]
+enum CallMap {
+    Open(HashMap<i32, CallResult>),
+    /// The connection closed. A fatal server response is kept, so calls that race with the close
+    /// get the same error, as in Hadoop's `Client$Connection.markClosed`.
+    Closed(Option<(String, String)>),
+}
+
 #[derive(Debug)]
 pub struct RpcConnection<C: RpcAlignmentContext> {
     protocol: String,
@@ -109,7 +121,7 @@ pub struct RpcConnection<C: RpcAlignmentContext> {
     user_info: UserInfo,
     next_call_id: AtomicI32,
     alignment_context: Option<Arc<Mutex<C>>>,
-    call_map: Arc<Mutex<Option<HashMap<i32, CallResult>>>>,
+    call_map: Arc<Mutex<CallMap>>,
     rpc_timeout: Option<Duration>,
     handle: Handle,
     sender: mpsc::Sender<Vec<u8>>,
@@ -121,7 +133,7 @@ struct PendingRpcCall {
     call_id: i32,
     method_name: String,
     receiver: Option<oneshot::Receiver<Result<Bytes>>>,
-    call_map: Arc<Mutex<Option<HashMap<i32, CallResult>>>>,
+    call_map: Arc<Mutex<CallMap>>,
     timeout: Option<Duration>,
     handle: Handle,
 }
@@ -164,7 +176,7 @@ impl PendingRpcCall {
 
 impl Drop for PendingRpcCall {
     fn drop(&mut self) {
-        if let Some(call_map) = self.call_map.lock().unwrap().as_mut() {
+        if let CallMap::Open(call_map) = &mut *self.call_map.lock().unwrap() {
             call_map.remove(&self.call_id);
         }
     }
@@ -201,7 +213,45 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
     ) -> Result<Self> {
         let client_id = Uuid::new_v4().to_bytes_le().to_vec();
         let next_call_id = AtomicI32::new(0);
-        let call_map = Arc::new(Mutex::new(Some(HashMap::new())));
+        let call_map = Arc::new(Mutex::new(CallMap::Open(HashMap::new())));
+        let rpc_timeout = config.ipc_client_rpc_timeout();
+
+        // The token is resolved once, before the header announces the auth protocol, so the
+        // header and the mechanism use the same credential. Reading the token file is blocking
+        // I/O, so it runs on the blocking pool, within the RPC timeout.
+        let token_services: Vec<String> = std::iter::once(options.token_service.to_owned())
+            .chain(token_service_aliases.iter().cloned())
+            .collect();
+        let resolve = {
+            let supplied = options.token.clone();
+            let use_token_file = options.auth.is_none();
+            let token_kind = options.token_kind.to_owned();
+            let services = token_services.clone();
+            handle.spawn_blocking(move || {
+                resolve_token(supplied, use_token_file, &token_kind, &services)
+            })
+        };
+        let resolved = match rpc_timeout {
+            Some(timeout) => {
+                let timed_resolve = {
+                    let _runtime = handle.enter();
+                    tokio::time::timeout(timeout, resolve)
+                };
+                timed_resolve.await.map_err(|_| {
+                    HadoopError::IOError(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "Timed out resolving the credentials for {url} after {}ms",
+                            timeout.as_millis()
+                        ),
+                    ))
+                })?
+            }
+            None => resolve.await,
+        };
+        let token = resolved.map_err(|error| {
+            HadoopError::OperationFailed(format!("Failed to resolve the connection token: {error}"))
+        })?;
 
         let mut stream = connect(url, config, handle).await?;
         stream.write_all("hrpc".as_bytes()).await?;
@@ -210,15 +260,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         // Service class
         stream.write_all(&[0u8]).await?;
         // Auth protocol
-        let token_services: Vec<_> = std::iter::once(options.token_service.to_owned())
-            .chain(token_service_aliases.iter().cloned())
-            .collect();
-        let sasl = use_sasl(
-            config,
-            options.token.as_ref(),
-            options.token_kind,
-            &token_services,
-        );
+        let sasl = needs_sasl(config.security_enabled(), token.as_ref());
         if sasl {
             stream.write_all(&(-33i8).to_be_bytes()).await?;
         } else {
@@ -227,16 +269,12 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
 
         let negotiation = negotiate_sasl_session(
             stream,
-            options.token_kind,
-            &token_services,
             config,
             options.effective_user,
             options.auth,
-            options.token,
+            token,
             sasl,
         );
-
-        let rpc_timeout = config.ipc_client_rpc_timeout();
 
         // Apply the RPC timeout to the SASL negotiation, so connecting fails if the server stops
         // responding
@@ -405,12 +443,18 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
             let (response_sender, receiver) = oneshot::channel::<Result<Bytes>>();
             {
                 let mut map = call_map.lock().unwrap();
-                match map.as_mut() {
-                    Some(m) => {
+                match &mut *map {
+                    CallMap::Open(m) => {
                         m.insert(call_id, response_sender);
                     }
+                    CallMap::Closed(Some((exception, message))) => {
+                        return Err(HadoopError::FatalRPCError(
+                            exception.clone(),
+                            message.clone(),
+                        ));
+                    }
                     // The request was never sent, so callers may retry it anywhere
-                    None => {
+                    CallMap::Closed(None) => {
                         return Err(HadoopError::IOError(std::io::Error::new(
                             ErrorKind::NotConnected,
                             "RPC listener disconnected before the request was sent",
@@ -451,7 +495,7 @@ fn encode_messages(messages: &[&[u8]]) -> Vec<u8> {
 }
 
 struct RpcListener<C: RpcAlignmentContext> {
-    call_map: Arc<Mutex<Option<HashMap<i32, CallResult>>>>,
+    call_map: Arc<Mutex<CallMap>>,
     reader: SaslReader,
     alive: bool,
     alignment_context: Option<Arc<Mutex<C>>>,
@@ -459,7 +503,7 @@ struct RpcListener<C: RpcAlignmentContext> {
 
 impl<C: RpcAlignmentContext> RpcListener<C> {
     fn new(
-        call_map: Arc<Mutex<Option<HashMap<i32, CallResult>>>>,
+        call_map: Arc<Mutex<CallMap>>,
         reader: SaslReader,
         alignment_context: Option<Arc<Mutex<C>>>,
     ) -> Self {
@@ -472,7 +516,7 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
     }
 
     async fn start(&mut self) {
-        loop {
+        let closing = loop {
             if let Err(error) = self.read_response().await {
                 match &error {
                     HadoopError::IOError(e) if e.kind() == ErrorKind::UnexpectedEof => {}
@@ -480,17 +524,33 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
                         warn!("RPC listener error: {:?}", e);
                     }
                 }
-                break;
+                break error;
             }
-        }
+        };
         self.alive = false;
 
-        if let Some(map) = self.call_map.lock().unwrap().take() {
+        let fatal = match &closing {
+            HadoopError::FatalRPCError(exception, message) => {
+                Some((exception.clone(), message.clone()))
+            }
+            _ => None,
+        };
+        let previous = std::mem::replace(
+            &mut *self.call_map.lock().unwrap(),
+            CallMap::Closed(fatal.clone()),
+        );
+        if let CallMap::Open(map) = previous {
             for (_, call) in map {
-                let _ = call.send(Err(HadoopError::IOError(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "RPC listener disconnected",
-                ))));
+                let error = match &fatal {
+                    Some((exception, message)) => {
+                        HadoopError::FatalRPCError(exception.clone(), message.clone())
+                    }
+                    None => HadoopError::IOError(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "RPC listener disconnected",
+                    )),
+                };
+                let _ = call.send(Err(error));
             }
         }
     }
@@ -499,10 +559,16 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
         // Read the size of the message
         let mut buf = [0u8; 4];
         self.reader.read_exact(&mut buf).await?;
-        let msg_length = u32::from_be_bytes(buf);
+        let msg_length = u32::from_be_bytes(buf) as usize;
+        if msg_length > MAX_SASL_RESPONSE_LENGTH {
+            return Err(HadoopError::IOError(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("server sent a {msg_length} byte response, over the limit"),
+            )));
+        }
 
         // Read the whole message
-        let mut buf = BytesMut::zeroed(msg_length as usize);
+        let mut buf = BytesMut::zeroed(msg_length);
         self.reader.read_exact(&mut buf).await?;
 
         let mut bytes = buf.freeze();
@@ -510,14 +576,27 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
 
         debug!("RPC header response: {:?}", rpc_response);
 
+        // A fatal response closes the connection whatever its call ID. Connection-level
+        // responses, such as an authorization failure of the connection context, use call ID
+        // -3, which has no pending call, so the listener fails all pending calls with it.
+        if rpc_response.status() == RpcStatusProto::Fatal {
+            warn!(
+                "RPC fatal error: {}: {}",
+                rpc_response.exception_class_name(),
+                rpc_response.error_msg()
+            );
+            return Err(HadoopError::FatalRPCError(
+                rpc_response.exception_class_name().to_string(),
+                rpc_response.error_msg().to_string(),
+            ));
+        }
+
         let call_id = rpc_response.call_id as i32;
 
-        let call = self
-            .call_map
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|m| m.remove(&call_id));
+        let call = match &mut *self.call_map.lock().unwrap() {
+            CallMap::Open(calls) => calls.remove(&call_id),
+            CallMap::Closed(_) => None,
+        };
 
         if let Some(call) = call {
             match rpc_response.status() {
@@ -540,23 +619,7 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
                         rpc_response.error_msg().to_string(),
                     )));
                 }
-                RpcStatusProto::Fatal => {
-                    warn!(
-                        "RPC fatal error: {}: {}",
-                        rpc_response.exception_class_name(),
-                        rpc_response.error_msg()
-                    );
-                    let error = || {
-                        HadoopError::FatalRPCError(
-                            rpc_response.exception_class_name().to_string(),
-                            rpc_response.error_msg().to_string(),
-                        )
-                    };
-                    // The server closes the connection after a fatal error. The call it answered
-                    // gets the error itself, and the other pending calls a disconnect.
-                    let _ = call.send(Err(error()));
-                    return Err(error());
-                }
+                RpcStatusProto::Fatal => unreachable!("fatal responses are handled above"),
             }
         }
         Ok(())
@@ -565,6 +628,7 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
 
 #[cfg(test)]
 mod tests {
+    use super::CallMap;
     use std::collections::HashMap;
     use std::io::ErrorKind;
     use std::sync::atomic::AtomicI32;
@@ -612,7 +676,7 @@ mod tests {
             },
             next_call_id: AtomicI32::new(0),
             alignment_context: None,
-            call_map: Arc::new(Mutex::new(Some(HashMap::new()))),
+            call_map: Arc::new(Mutex::new(CallMap::Open(HashMap::new()))),
             rpc_timeout: None,
             handle: runtime.handle().clone(),
             sender,
@@ -656,9 +720,11 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        let call_map = Arc::new(Mutex::new(Some(HashMap::new())));
+        let call_map = Arc::new(Mutex::new(CallMap::Open(HashMap::new())));
         let (sender, receiver) = oneshot::channel();
-        call_map.lock().unwrap().as_mut().unwrap().insert(1, sender);
+        if let CallMap::Open(calls) = &mut *call_map.lock().unwrap() {
+            calls.insert(1, sender);
+        }
 
         let response = PendingRpcCall {
             call_id: 1,
@@ -673,7 +739,7 @@ mod tests {
         assert!(
             matches!(error, crate::HadoopError::IOError(ref e) if e.kind() == ErrorKind::TimedOut)
         );
-        assert!(call_map.lock().unwrap().as_ref().unwrap().is_empty());
+        assert!(matches!(&*call_map.lock().unwrap(), CallMap::Open(calls) if calls.is_empty()));
     }
 
     #[test]
@@ -1049,5 +1115,82 @@ mod tests {
             matches!(&error, crate::HadoopError::SASLError(message) if message.contains("before authentication completed")),
             "{error:?}"
         );
+    }
+
+    /// A fatal response on the connection context's call ID, -3, has no pending call. It closes
+    /// the connection, so the pending call and any call made afterwards get the fatal error.
+    #[test]
+    fn connection_level_fatal_response_fails_every_call() {
+        use prost::Message;
+
+        use crate::proto::common::{
+            RpcRequestHeaderProto, RpcResponseHeaderProto,
+            rpc_response_header_proto::RpcStatusProto,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = Configuration::new(None, None).unwrap();
+        let (first, second) = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 7];
+                socket.read_exact(&mut header).await.unwrap();
+                // The connection context, then the call
+                for _ in 0..2 {
+                    let mut length = [0u8; 4];
+                    socket.read_exact(&mut length).await.unwrap();
+                    let mut call = vec![0u8; u32::from_be_bytes(length) as usize];
+                    socket.read_exact(&mut call).await.unwrap();
+                    let _ = RpcRequestHeaderProto::decode_length_delimited(&call[..]).unwrap();
+                }
+                let response = RpcResponseHeaderProto {
+                    call_id: (-3i32) as u32,
+                    status: RpcStatusProto::Fatal as i32,
+                    exception_class_name: Some(
+                        "org.apache.hadoop.security.AccessControlException".to_string(),
+                    ),
+                    error_msg: Some("denied".to_string()),
+                    ..Default::default()
+                }
+                .encode_length_delimited_to_vec();
+                socket
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(&response).await.unwrap();
+                let mut rest = Vec::new();
+                let _ = socket.read_to_end(&mut rest).await;
+            });
+
+            let options = RpcConnectionOptions {
+                protocol: "org.apache.hadoop.example.Protocol",
+                token_kind: "EXAMPLE_TOKEN",
+                token_service: "example",
+                effective_user: None,
+                auth: None,
+                token: None,
+            };
+            let connection =
+                RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
+                    .await
+                    .unwrap();
+            let first = connection.call("method", &[]).await.err().unwrap();
+            // Made after the connection closed, so it must not look like a plain disconnect
+            let second = connection.call("method", &[]).await.err().unwrap();
+            (first, second)
+        });
+
+        for error in [first, second] {
+            assert!(
+                matches!(&error, crate::HadoopError::FatalRPCError(class, _)
+                    if class == "org.apache.hadoop.security.AccessControlException"),
+                "{error:?}"
+            );
+        }
     }
 }

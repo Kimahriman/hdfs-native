@@ -23,6 +23,7 @@ use crate::{Result, YarnError};
 
 /// Holds either a [Runtime] or a [Handle] to an existing runtime for IO tasks
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum IORuntime {
     Runtime(Runtime),
     Handle(Handle),
@@ -52,7 +53,20 @@ impl IORuntime {
 #[derive(Clone, Debug)]
 pub(crate) enum RuntimeHolder {
     Custom(Arc<IORuntime>),
-    Default(Arc<OnceLock<Runtime>>),
+    Default(Arc<DefaultRuntime>),
+}
+
+/// The runtime a client creates when it isn't built inside one. Dropping it shuts it down in the
+/// background, so the last client can be dropped from async code without panicking.
+#[derive(Debug, Default)]
+pub(crate) struct DefaultRuntime(OnceLock<Runtime>);
+
+impl Drop for DefaultRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Waits for `duration` on the runtime of `handle`, so the timer works when the caller isn't
@@ -70,7 +84,7 @@ impl RuntimeHolder {
         if let Some(rt) = rt {
             Self::Custom(Arc::new(rt))
         } else {
-            Self::Default(Arc::new(OnceLock::new()))
+            Self::Default(Arc::new(DefaultRuntime::default()))
         }
     }
 
@@ -79,10 +93,11 @@ impl RuntimeHolder {
             Self::Custom(rt) => rt.handle().clone(),
             Self::Default(rt) => match Handle::try_current() {
                 Ok(handle) => handle,
-                Err(_) => rt
-                    .get_or_init(|| Runtime::new().expect("Failed to create tokio runtime"))
-                    .handle()
-                    .clone(),
+                Err(_) => {
+                    rt.0.get_or_init(|| Runtime::new().expect("Failed to create tokio runtime"))
+                        .handle()
+                        .clone()
+                }
             },
         }
     }
@@ -218,6 +233,7 @@ macro_rules! client_options_methods {
 ///     .unwrap();
 /// ```
 #[derive(Default)]
+#[non_exhaustive]
 pub struct YarnClientBuilder {
     options: ClientOptions,
 }
@@ -241,12 +257,19 @@ impl YarnClientBuilder {
     /// Asynchronously create a [YarnClient] instance, loading XML config files without blocking a
     /// Tokio worker thread.
     pub async fn build_async(self) -> Result<YarnClient> {
-        YarnClient::build(self.options.build_context_async().await?)
+        let context = self.options.build_context_async().await?;
+        // Building resolves the ResourceManagers' host names, which can block
+        tokio::task::spawn_blocking(move || YarnClient::build(context))
+            .await
+            .map_err(|error| {
+                YarnError::OperationFailed(format!("building the client failed: {error}"))
+            })?
     }
 }
 
 /// A newly reserved application ID, from [`YarnClient::create_application`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NewApplication {
     pub application_id: ApplicationId,
     /// The most resources the cluster grants a single container.
@@ -255,6 +278,7 @@ pub struct NewApplication {
 
 /// Filters for [`YarnClient::get_applications`]. Empty fields match everything.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ApplicationFilter {
     pub states: Vec<ApplicationState>,
     pub application_types: Vec<String>,
@@ -285,6 +309,7 @@ impl From<&ApplicationFilter> for GetApplicationsRequestProto {
 /// A client to the ResourceManager of a YARN cluster, for submitting, monitoring and managing
 /// applications.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct YarnClient {
     protocol: Arc<ApplicationClientProtocol>,
     config: Arc<Configuration>,
@@ -337,6 +362,7 @@ impl YarnClient {
         self.protocol.submit_application(context.clone()).await?;
 
         let start = Instant::now();
+        let mut resubmit = false;
         loop {
             match self.get_application_report(application_id).await {
                 Ok(report) => match report.state {
@@ -352,17 +378,20 @@ impl YarnClient {
                     _ => return Ok(application_id),
                 },
                 // A ResourceManager failover can lose an application that was not saved yet
-                Err(YarnError::ApplicationNotFound(_)) => {
-                    log::info!("Re-submitting {application_id} after the ResourceManager lost it");
-                    self.protocol.submit_application(context.clone()).await?;
-                }
+                Err(YarnError::ApplicationNotFound(_)) => resubmit = true,
                 Err(error) => return Err(error),
             }
 
+            // Wait a poll interval before resubmitting, so a slow state store isn't flooded
             self.wait_for_poll(start, || {
                 format!("Timed out waiting for {application_id} to be submitted")
             })
             .await?;
+            if resubmit {
+                log::info!("Re-submitting {application_id} after the ResourceManager lost it");
+                self.protocol.submit_application(context.clone()).await?;
+                resubmit = false;
+            }
         }
     }
 
@@ -595,6 +624,7 @@ impl YarnClient {
     /// time in milliseconds since the epoch. Only the token's renewer may renew it, and never
     /// beyond its maximum lifetime.
     pub async fn renew_delegation_token(&self, token: &Token) -> Result<u64> {
+        self.check_rm_token(token)?;
         Ok(self
             .protocol
             .renew_delegation_token(token_proto(token))
@@ -604,9 +634,31 @@ impl YarnClient {
 
     /// Cancel a ResourceManager delegation token so it can no longer be used.
     pub async fn cancel_delegation_token(&self, token: &Token) -> Result<()> {
+        self.check_rm_token(token)?;
         self.protocol
             .cancel_delegation_token(token_proto(token))
             .await?;
+        Ok(())
+    }
+}
+
+impl YarnClient {
+    /// Only a ResourceManager delegation token issued by this cluster's ResourceManagers is sent
+    /// to them. Any other token's password would be disclosed to the wrong server.
+    fn check_rm_token(&self, token: &Token) -> Result<()> {
+        if token.kind() != crate::proxy::RM_DELEGATION_TOKEN_KIND {
+            return Err(YarnError::InvalidArgument(format!(
+                "expected a {} token, got a {} token",
+                crate::proxy::RM_DELEGATION_TOKEN_KIND,
+                token.kind()
+            )));
+        }
+        if !self.protocol.token_is_for_servers(token) {
+            return Err(YarnError::InvalidArgument(format!(
+                "the token is for {}, which is not a ResourceManager of this cluster",
+                token.service()
+            )));
+        }
         Ok(())
     }
 }
@@ -659,5 +711,41 @@ mod test {
         );
         assert_eq!(proto.queues, vec!["default"]);
         assert_eq!(proto.limit, Some(10));
+    }
+
+    #[test]
+    fn delegation_token_operations_reject_foreign_tokens() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = YarnClientBuilder::new()
+            .with_config([("yarn.resourcemanager.address", "127.0.0.1:18032")])
+            .build()
+            .unwrap();
+
+        // An HDFS token is never sent to the ResourceManager
+        let hdfs_token = Token::new(
+            Vec::new(),
+            b"secret".to_vec(),
+            "HDFS_DELEGATION_TOKEN",
+            "127.0.0.1:18032",
+        );
+        let error = runtime
+            .block_on(client.renew_delegation_token(&hdfs_token))
+            .unwrap_err();
+        assert!(matches!(error, YarnError::InvalidArgument(_)), "{error:?}");
+
+        // Nor is a ResourceManager token of another cluster
+        let other_cluster = Token::new(
+            Vec::new(),
+            b"secret".to_vec(),
+            crate::proxy::RM_DELEGATION_TOKEN_KIND,
+            "10.9.9.9:8032",
+        );
+        let error = runtime
+            .block_on(client.cancel_delegation_token(&other_cluster))
+            .unwrap_err();
+        assert!(matches!(error, YarnError::InvalidArgument(_)), "{error:?}");
     }
 }

@@ -40,7 +40,7 @@ const INVALID_TOKEN_EXCEPTION: &str = "org.apache.hadoop.security.token.SecretMa
 #[derive(Debug)]
 struct ProxyConnection {
     url: String,
-    inner: Arc<tokio::sync::Mutex<Option<RpcConnection<AlignmentContext>>>>,
+    inner: Arc<tokio::sync::Mutex<Option<Arc<RpcConnection<AlignmentContext>>>>>,
     alignment_context: Option<Arc<Mutex<AlignmentContext>>>,
     /// `ha-hdfs:<nameservice>` when this NameNode belongs to a logical name service
     logical_token_service: Option<String>,
@@ -148,12 +148,12 @@ impl ProxyConnection {
             .await
             .map_err(ProxyCallError::before_request)?;
         for attempt in 0..2 {
-            let rpc_response = {
-                let mut connection = self.inner.lock().await;
-                match &mut *connection {
-                    Some(c) if c.is_alive() => (),
-                    c => {
-                        *c = Some(
+            let connection = {
+                let mut cached = self.inner.lock().await;
+                match cached.as_ref() {
+                    Some(connection) if connection.is_alive() => Arc::clone(connection),
+                    _ => {
+                        let connection = Arc::new(
                             RpcConnection::connect_with_token_service_aliases(
                                 &self.url,
                                 RpcConnectionOptions {
@@ -172,12 +172,15 @@ impl ProxyConnection {
                             .await
                             .map_err(|error| ProxyCallError::before_request(error.into()))?,
                         );
+                        *cached = Some(Arc::clone(&connection));
+                        connection
                     }
                 }
-
-                connection.as_ref().unwrap().call(method_name, message)
             };
-            let result: Result<Bytes> = rpc_response.await.map_err(HdfsError::from);
+            let result: Result<Bytes> = connection
+                .call(method_name, message)
+                .await
+                .map_err(HdfsError::from);
 
             #[cfg(feature = "integration-test")]
             let result = if result.is_ok()
@@ -197,7 +200,15 @@ impl ProxyConnection {
                 // replay a mutation that the NameNode already committed.
                 Err(HdfsError::IOError(ref e)) if !write && attempt == 0 => {
                     warn!("IO error on RPC call, retrying: {:?}", e);
-                    *self.inner.lock().await = None;
+                    // Drop only the connection that failed. Other calls that failed on it may
+                    // already have reconnected, and that new connection is still good.
+                    let mut cached = self.inner.lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &connection))
+                    {
+                        *cached = None;
+                    }
                     continue;
                 }
                 Err(error) => return Err(ProxyCallError::after_request(error)),
@@ -592,11 +603,13 @@ impl NameServiceProxy {
                 Err(e) if Self::is_authentication_error(e.error()) => {
                     return Err(e.into_error());
                 }
-                // RPCError indicates the call was successfully attempted but had an error, so should be returned immediately
+                // An error the server raised for the call, or one that closed the connection, is
+                // returned immediately unless it says the server can't serve the call
                 Err(e)
                     if matches!(
                         e.error(),
-                        HdfsError::RPCError(exception, _) if !Self::is_retriable(exception)
+                        HdfsError::RPCError(exception, _) | HdfsError::FatalRPCError(exception, _)
+                            if !Self::is_retriable(exception)
                     ) =>
                 {
                     return Err(e.into_error());
@@ -623,12 +636,17 @@ impl NameServiceProxy {
                     failovers += 1;
                     let num_proxies = self.proxy_connections.len() as u32;
                     if failovers.is_multiple_of(num_proxies) {
-                        tokio::time::sleep(exponential_failover_sleep(
+                        // Back off once per pass over the servers, starting at the base delay
+                        let delay = exponential_failover_sleep(
                             self.failover_sleep_base_millis,
                             self.failover_sleep_max_millis,
-                            failovers / num_proxies,
-                        ))
-                        .await;
+                            failovers / num_proxies - 1,
+                        );
+                        // Spawned on the client's runtime, so the timer works from any caller
+                        let _ = self.proxy_connections[0]
+                            .handle
+                            .spawn(tokio::time::sleep(delay))
+                            .await;
                     }
 
                     proxy_index = (proxy_index + 1) % self.proxy_connections.len();
@@ -650,10 +668,14 @@ impl NameServiceProxy {
     }
 }
 
+/// Capped first and then jittered by [0.5, 1.5), as Hadoop's exponential retry policy does, so
+/// retrying clients spread out instead of all waking at the cap.
 fn exponential_failover_sleep(base_millis: u64, max_millis: u64, failovers: u32) -> Duration {
-    let uncapped = base_millis.saturating_mul(1u64 << failovers.min(32));
-    let jittered = (uncapped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
-    Duration::from_millis(jittered.min(max_millis))
+    let capped = base_millis
+        .saturating_mul(1u64 << failovers.min(32))
+        .min(max_millis);
+    let jittered = (capped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
+    Duration::from_millis(jittered)
 }
 
 #[cfg(test)]
@@ -820,10 +842,9 @@ mod tests {
 
             assert!(first_backoff >= Duration::from_millis(500));
             assert!(first_backoff <= Duration::from_millis(1500));
-            assert_eq!(
-                exponential_failover_sleep(500, 15000, 20),
-                Duration::from_millis(15000)
-            );
+            let capped = exponential_failover_sleep(500, 15000, 20);
+            assert!(capped >= Duration::from_millis(7500));
+            assert!(capped <= Duration::from_millis(22500));
         }
     }
 }

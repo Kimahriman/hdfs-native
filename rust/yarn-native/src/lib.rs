@@ -36,6 +36,6 @@ pub(crate) mod proxy;
 pub mod records;
 pub(crate) mod resourcemanager;
 
-pub use client::{YarnClient, YarnClientBuilder};
+pub use client::{ApplicationFilter, IORuntime, NewApplication, YarnClient, YarnClientBuilder};
 pub use error::{Result, YarnError};
 pub use hadoop_native::security::user::{Credentials, SerializedFormat, Token};

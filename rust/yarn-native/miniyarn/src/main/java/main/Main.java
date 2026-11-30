@@ -33,6 +33,8 @@ public final class Main {
     private static final String RESTART_DONE = "rm-restarted";
     private static final String FAILOVER_TRIGGER = "failover-rm";
     private static final String FAILOVER_DONE = "rm-failed-over";
+    // Written with the reason when a restart or failover fails, so the test fails at once
+    private static final String CHANGE_FAILED = "rm-change-failed";
 
     public static void main(String[] args) throws Exception {
         String workDir = System.getenv("YARN_NATIVE_TEST_DIR");
@@ -176,7 +178,13 @@ public final class Main {
                 Thread.sleep(100);
             } catch (Exception e) {
                 e.printStackTrace(System.err);
-                return;
+                // Report the failure to the test, and keep watching for later changes
+                try {
+                    java.nio.file.Files.writeString(
+                        new File(workDir, CHANGE_FAILED).toPath(), String.valueOf(e));
+                } catch (IOException writeError) {
+                    writeError.printStackTrace(System.err);
+                }
             }
         }
     }

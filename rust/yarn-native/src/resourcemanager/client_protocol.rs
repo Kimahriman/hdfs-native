@@ -21,6 +21,13 @@ impl ApplicationClientProtocol {
         self.proxy.token_service()
     }
 
+    pub(crate) fn token_is_for_servers(
+        &self,
+        token: &hadoop_native::security::user::Token,
+    ) -> bool {
+        self.proxy.token_is_for_servers(token)
+    }
+
     pub(crate) async fn get_new_application(&self) -> Result<yarn::GetNewApplicationResponseProto> {
         // Retrying only reserves another application ID, which is harmless
         self.proxy

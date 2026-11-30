@@ -2,7 +2,7 @@ use std::time::Instant;
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
@@ -19,6 +19,9 @@ const RESTART_TRIGGER: &str = "restart-rm";
 const RESTART_DONE: &str = "rm-restarted";
 const FAILOVER_TRIGGER: &str = "failover-rm";
 const FAILOVER_DONE: &str = "rm-failed-over";
+const CHANGE_FAILED: &str = "rm-change-failed";
+/// Cluster startups run one at a time in a process, so parallel tests don't race for ports
+static CLUSTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Optional MiniYARNCluster setups, for testing how clients handle ResourceManager changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,6 +53,7 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub struct MiniYarn {
     resource_manager_addresses: Vec<String>,
     features: Vec<YarnFeatures>,
+    _cluster_lock: std::sync::MutexGuard<'static, ()>,
     process: Child,
     stdout_thread: Option<thread::JoinHandle<()>>,
     work_dir: tempfile::TempDir,
@@ -65,6 +69,9 @@ impl MiniYarn {
 
     /// Start a cluster with the given features, such as two ResourceManagers for HA.
     pub fn with_features(features: &[YarnFeatures]) -> Result<Self> {
+        let cluster_lock = CLUSTER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mvn = which::which("mvn").map_err(|error| {
             YarnError::OperationFailed(format!("failed to find mvn executable: {error}"))
         })?;
@@ -181,6 +188,7 @@ impl MiniYarn {
         Ok(Self {
             resource_manager_addresses,
             features: features.to_vec(),
+            _cluster_lock: cluster_lock,
             process,
             stdout_thread: Some(stdout_thread),
             work_dir,
@@ -222,24 +230,24 @@ impl MiniYarn {
 
     /// Restart the active ResourceManager and wait until the NodeManager has registered with
     /// it again. Needs [`YarnFeatures::Recovery`] or [`YarnFeatures::HA`].
-    pub fn restart_resource_manager(&self) -> Result<()> {
+    pub async fn restart_resource_manager(&mut self) -> Result<()> {
         if !self.has_recovery() {
             return Err(YarnError::InvalidArgument(
                 "restarting the ResourceManager needs YarnFeatures::Recovery".to_owned(),
             ));
         }
-        self.trigger(RESTART_TRIGGER, RESTART_DONE)
+        self.trigger(RESTART_TRIGGER, RESTART_DONE).await
     }
 
     /// Make the standby ResourceManager active, and wait until the NodeManager has registered
     /// with it. Needs [`YarnFeatures::HA`].
-    pub fn fail_over_resource_manager(&self) -> Result<()> {
+    pub async fn fail_over_resource_manager(&mut self) -> Result<()> {
         if !self.features.contains(&YarnFeatures::HA) {
             return Err(YarnError::InvalidArgument(
                 "failing over the ResourceManager needs YarnFeatures::HA".to_owned(),
             ));
         }
-        self.trigger(FAILOVER_TRIGGER, FAILOVER_DONE)
+        self.trigger(FAILOVER_TRIGGER, FAILOVER_DONE).await
     }
 
     fn has_recovery(&self) -> bool {
@@ -248,22 +256,37 @@ impl MiniYarn {
             .any(|feature| matches!(feature, YarnFeatures::Recovery | YarnFeatures::HA))
     }
 
-    fn trigger(&self, trigger: &str, done: &str) -> Result<()> {
-        let work_dir: &Path = self.work_dir.path();
-        let done = work_dir.join(done);
-        let _ = std::fs::remove_file(&done);
+    /// Asks the cluster to make a change, and waits for it. Waits without blocking the runtime,
+    /// and fails as soon as the cluster reports a failure or exits.
+    async fn trigger(&mut self, trigger: &str, done: &str) -> Result<()> {
+        let work_dir: PathBuf = self.work_dir.path().to_path_buf();
+        let done_path = work_dir.join(done);
+        let failed_path = work_dir.join(CHANGE_FAILED);
+        let _ = std::fs::remove_file(&done_path);
+        let _ = std::fs::remove_file(&failed_path);
         std::fs::File::create(work_dir.join(trigger))?;
 
         let start = Instant::now();
-        while !done.exists() {
+        while !done_path.exists() {
+            if let Ok(reason) = std::fs::read_to_string(&failed_path) {
+                let _ = std::fs::remove_file(&failed_path);
+                return Err(YarnError::OperationFailed(format!(
+                    "MiniYARNCluster failed to handle {trigger}: {reason}"
+                )));
+            }
+            if let Some(status) = self.process.try_wait()? {
+                return Err(YarnError::OperationFailed(format!(
+                    "MiniYARNCluster exited with {status} while handling {trigger}"
+                )));
+            }
             if start.elapsed() >= RESOURCE_MANAGER_CHANGE_TIMEOUT {
                 return Err(YarnError::OperationFailed(format!(
                     "timed out waiting for MiniYARNCluster to handle {trigger}"
                 )));
             }
-            thread::sleep(TRIGGER_POLL_INTERVAL);
+            tokio::time::sleep(TRIGGER_POLL_INTERVAL).await;
         }
-        std::fs::remove_file(&done)?;
+        std::fs::remove_file(&done_path)?;
         Ok(())
     }
 }

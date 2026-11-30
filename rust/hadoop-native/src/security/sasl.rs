@@ -22,6 +22,9 @@ use super::gssapi::GssapiSession;
 use super::user::{Token, User, UserInfo};
 
 const SASL_CALL_ID: i32 = -33;
+/// Largest SASL response accepted, matching Hadoop's default `ipc.maximum.response.length`.
+/// The length prefix comes from the peer before it has authenticated, so it must be bounded.
+pub(crate) const MAX_SASL_RESPONSE_LENGTH: usize = 128 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthMethod {
     Simple,
@@ -65,11 +68,10 @@ fn sasl_summary(message: &RpcSaslProto) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Negotiates SASL on a connection whose header announced SASL. `token` is the token resolved
+/// for this connection, so the same credential decides both the header and the mechanism.
 pub(crate) async fn negotiate_sasl_session(
     stream: TcpStream,
-    token_kind: &str,
-    services: &[String],
     config: &Configuration,
     effective_user: Option<String>,
     auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
@@ -81,8 +83,8 @@ pub(crate) async fn negotiate_sasl_session(
     let mut writer = SaslWriter::new(writer);
 
     let security_enabled = config.security_enabled();
-    let explicit_token = token.is_some();
-    // The caller decided with `use_sasl` and told the server in the connection header
+    let token_present = token.is_some();
+    // The caller decided with `needs_sasl` and told the server in the connection header
     if !sasl {
         return Ok((User::get_simple_user(effective_user), reader, writer));
     }
@@ -100,24 +102,17 @@ pub(crate) async fn negotiate_sasl_session(
         let mut response: Option<RpcSaslProto> = None;
         let mut message = reader.read_response().await?;
         debug!("Handling SASL message: {}", sasl_summary(&message));
-        match SaslState::try_from(message.state).unwrap() {
+        let state = SaslState::try_from(message.state).map_err(|_| {
+            HdfsError::SASLError(format!("unknown SASL state {} from server", message.state))
+        })?;
+        match state {
             SaslState::Negotiate => {
                 let auths = std::mem::take(&mut message.auths);
-                let token_kind = token_kind.to_owned();
-                let services = services.to_vec();
                 let effective_user = effective_user.clone();
                 let auth = auth.clone();
                 let token = token.clone();
                 let (mut selected_auth, selected_session) = run_blocking(move || {
-                    select_method(
-                        &auths,
-                        &token_kind,
-                        &services,
-                        effective_user,
-                        auth,
-                        token,
-                        security_enabled,
-                    )
+                    select_method(&auths, effective_user, auth, token, security_enabled)
                 })
                 .await?;
                 session = selected_session;
@@ -168,7 +163,11 @@ pub(crate) async fn negotiate_sasl_session(
                 }
                 done = true;
             }
-            _ => todo!(),
+            other => {
+                return Err(HdfsError::SASLError(format!(
+                    "unexpected SASL state {other:?} during negotiation"
+                )));
+            }
         }
 
         if let Some(r) = response {
@@ -192,7 +191,7 @@ pub(crate) async fn negotiate_sasl_session(
     // caller supplied a token: the services that take one, such as YARN's ApplicationMaster and
     // NodeManager endpoints, never accept simple authentication.
     if session.is_none()
-        && (security_enabled || explicit_token)
+        && (security_enabled || token_present)
         && !config.ipc_client_fallback_to_simple_auth_allowed()
     {
         return Err(HdfsError::SASLError(
@@ -222,18 +221,26 @@ pub(crate) async fn negotiate_sasl_session(
     Ok((user_info, reader, writer))
 }
 
-/// Whether a connection should negotiate SASL rather than use simple authentication. Like
-/// Hadoop's Java client, it does when security is enabled or when it has a token to use: one the
-/// caller supplied, or one for this connection's services in `HADOOP_TOKEN_FILE_LOCATION`.
-pub(crate) fn use_sasl(
-    config: &Configuration,
-    token: Option<&Token>,
+/// Whether a connection negotiates SASL rather than use simple authentication. Like Hadoop's Java
+/// client, it does when security is enabled or the connection has a token to authenticate with.
+pub(crate) fn needs_sasl(security_enabled: bool, token: Option<&Token>) -> bool {
+    security_enabled || token.is_some()
+}
+
+/// The token a connection authenticates with: the one supplied for it, or else the token of
+/// `token_kind` for `services` in `HADOOP_TOKEN_FILE_LOCATION`. Reads the token file, so call it
+/// off the async worker threads.
+pub(crate) fn resolve_token(
+    supplied: Option<Token>,
+    use_token_file: bool,
     token_kind: &str,
     services: &[String],
-) -> bool {
-    config.security_enabled()
-        || token.is_some()
-        || User::get().find_token(token_kind, services).is_some()
+) -> Option<Token> {
+    supplied.or_else(|| {
+        use_token_file
+            .then(|| User::get().find_token(token_kind, services).cloned())
+            .flatten()
+    })
 }
 
 async fn step_session(
@@ -266,32 +273,37 @@ where
         })?
 }
 
+/// Whether the mechanism the server names for `auth` is the one Hadoop uses for its method.
+fn valid_mechanism(auth: &SaslAuth, method: AuthMethod) -> bool {
+    matches!(
+        (method, auth.mechanism.as_str()),
+        (AuthMethod::Simple, "")
+            | (AuthMethod::Token, "DIGEST-MD5")
+            | (AuthMethod::Kerberos, "GSSAPI")
+    )
+}
+
+/// Selects the mechanism to authenticate with from the server's offer. Authenticated methods are
+/// preferred whatever order the server lists them in, and SIMPLE is only returned when nothing
+/// else is usable. The caller decides whether accepting SIMPLE is allowed.
 fn select_method(
     auths: &[SaslAuth],
-    token_kind: &str,
-    services: &[String],
     effective_user: Option<String>,
     client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
-    explicit_token: Option<Token>,
+    token: Option<Token>,
     security_enabled: bool,
 ) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
-    let user = User::get();
-    // A token passed for this connection always wins. Tokens from the token file are only used
-    // when the client was not given explicit Kerberos credentials.
-    let token = explicit_token.as_ref().or_else(|| {
-        client_auth
-            .is_none()
-            .then(|| user.find_token(token_kind, services))
-            .flatten()
-    });
+    let mut simple = None;
     for auth in auths {
-        match (AuthMethod::parse(&auth.method), token) {
-            (Some(AuthMethod::Simple), _) => {
-                return Ok((auth.clone(), None));
+        let method = AuthMethod::parse(&auth.method);
+        match method {
+            Some(AuthMethod::Simple) if valid_mechanism(auth, AuthMethod::Simple) => {
+                simple.get_or_insert(auth);
             }
-            // Without Hadoop security the client has no Kerberos credentials to offer, so it
-            // only authenticates with a token
-            (Some(AuthMethod::Kerberos), _) if security_enabled => {
+            // Without Hadoop security the client has no Kerberos credentials to offer
+            Some(AuthMethod::Kerberos)
+                if security_enabled && valid_mechanism(auth, AuthMethod::Kerberos) =>
+            {
                 let session = GssapiSession::new(
                     auth.protocol(),
                     auth.server_id(),
@@ -300,19 +312,23 @@ fn select_method(
                 )?;
                 return Ok((auth.clone(), Some(Box::new(session))));
             }
-            (Some(AuthMethod::Token), Some(token)) => {
-                let session = DigestSaslSession::from_token(
-                    auth.protocol().to_string(),
-                    auth.server_id().to_string(),
-                    token,
-                );
-
-                return Ok((auth.clone(), Some(Box::new(session))));
+            Some(AuthMethod::Token) if valid_mechanism(auth, AuthMethod::Token) => {
+                if let Some(token) = token.as_ref() {
+                    let session = DigestSaslSession::from_token(
+                        auth.protocol().to_string(),
+                        auth.server_id().to_string(),
+                        token,
+                    );
+                    return Ok((auth.clone(), Some(Box::new(session))));
+                }
             }
             _ => (),
         }
     }
-    Err(HdfsError::NoSASLMechanism)
+    match simple {
+        Some(auth) => Ok((auth.clone(), None)),
+        None => Err(HdfsError::NoSASLMechanism),
+    }
 }
 
 pub(crate) struct SaslReader {
@@ -338,16 +354,24 @@ impl SaslReader {
         let mut buf = [0u8; 4];
         self.stream.read_exact(&mut buf).await?;
 
-        let msg_length = u32::from_be_bytes(buf);
+        let msg_length = u32::from_be_bytes(buf) as usize;
+        if msg_length > MAX_SASL_RESPONSE_LENGTH {
+            return Err(HdfsError::SASLError(format!(
+                "server sent a {msg_length} byte SASL response, over the {MAX_SASL_RESPONSE_LENGTH} byte limit"
+            )));
+        }
 
-        let mut buf = BytesMut::zeroed(msg_length as usize);
+        let mut buf = BytesMut::zeroed(msg_length);
         self.stream.read_exact(&mut buf).await?;
 
         let mut bytes = buf.freeze();
         let rpc_response = RpcResponseHeaderProto::decode_length_delimited(&mut bytes)?;
         debug!("RPC response: {:?}", rpc_response);
 
-        match RpcStatusProto::try_from(rpc_response.status).unwrap() {
+        let status = RpcStatusProto::try_from(rpc_response.status).map_err(|_| {
+            HdfsError::SASLError(format!("unknown RPC status {}", rpc_response.status))
+        })?;
+        match status {
             RpcStatusProto::Error => {
                 return Err(HdfsError::RPCError(
                     rpc_response.exception_class_name().to_string(),
@@ -375,7 +399,10 @@ impl SaslReader {
                 if !self.buffer.has_remaining() {
                     let response = self.read_response().await?;
                     if response.state() != SaslState::Wrap {
-                        todo!();
+                        return Err(HdfsError::SASLError(format!(
+                            "expected a wrapped message, got {:?}",
+                            response.state()
+                        )));
                     }
 
                     let decoded = session.lock().unwrap().decode(response.token())?;
@@ -451,7 +478,7 @@ impl SaslWriter {
                 .lock()
                 .unwrap()
                 .encode(buf)
-                .unwrap_or_else(|_| todo!());
+                .map_err(|error| io::Error::other(error.to_string()))?;
 
             rpc_sasl.token = Some(encoded);
 
@@ -472,13 +499,9 @@ impl std::fmt::Debug for SaslWriter {
 }
 #[cfg(test)]
 mod tests {
-    fn rm() -> Vec<String> {
-        vec!["rm:8030".to_string()]
-    }
-
     use std::collections::HashMap;
 
-    use super::{select_method, use_sasl};
+    use super::{MAX_SASL_RESPONSE_LENGTH, needs_sasl, select_method};
     use crate::config::Configuration;
     use crate::proto::common::rpc_sasl_proto::SaslAuth;
     use crate::security::user::Token;
@@ -503,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn sasl_is_used_when_security_is_enabled_or_a_token_is_supplied() {
+    fn sasl_is_needed_when_security_is_enabled_or_a_token_is_present() {
         let simple = Configuration::new(None, None).unwrap();
         let kerberos = Configuration::new(
             None,
@@ -513,18 +536,17 @@ mod tests {
             )])),
         )
         .unwrap();
+        let token = token();
 
-        assert!(!use_sasl(&simple, None, "YARN_AM_RM_TOKEN", &rm()));
-        assert!(use_sasl(&simple, Some(&token()), "YARN_AM_RM_TOKEN", &rm()));
-        assert!(use_sasl(&kerberos, None, "YARN_AM_RM_TOKEN", &rm()));
+        assert!(!needs_sasl(simple.security_enabled(), None));
+        assert!(needs_sasl(simple.security_enabled(), Some(&token)));
+        assert!(needs_sasl(kerberos.security_enabled(), None));
     }
 
     #[test]
     fn explicit_token_selects_token_auth() {
         let (selected, session) = select_method(
             &[auth("TOKEN", "DIGEST-MD5")],
-            "YARN_AM_RM_TOKEN",
-            &rm(),
             None,
             None,
             Some(token()),
@@ -537,11 +559,30 @@ mod tests {
     }
 
     #[test]
+    fn token_is_preferred_over_simple_in_any_server_order() {
+        for offer in [
+            [auth("SIMPLE", ""), auth("TOKEN", "DIGEST-MD5")],
+            [auth("TOKEN", "DIGEST-MD5"), auth("SIMPLE", "")],
+        ] {
+            let (selected, session) =
+                select_method(&offer, None, None, Some(token()), false).unwrap();
+            assert_eq!(selected.method, "TOKEN");
+            assert!(session.is_some());
+        }
+    }
+
+    #[test]
+    fn simple_is_only_selected_when_nothing_else_is_usable() {
+        let (selected, session) =
+            select_method(&[auth("SIMPLE", "")], None, None, None, false).unwrap();
+        assert_eq!(selected.method, "SIMPLE");
+        assert!(session.is_none());
+    }
+
+    #[test]
     fn kerberos_is_skipped_when_security_is_disabled() {
         let (selected, _) = select_method(
             &[auth("KERBEROS", "GSSAPI"), auth("TOKEN", "DIGEST-MD5")],
-            "YARN_AM_RM_TOKEN",
-            &rm(),
             None,
             None,
             Some(token()),
@@ -553,36 +594,25 @@ mod tests {
     }
 
     #[test]
+    fn mechanisms_must_match_their_method() {
+        // A TOKEN offer with a Kerberos mechanism is not one Hadoop would accept
+        let error = select_method(&[auth("TOKEN", "GSSAPI")], None, None, Some(token()), false)
+            .err()
+            .unwrap();
+        assert!(matches!(error, crate::HadoopError::NoSASLMechanism));
+    }
+
+    #[test]
     fn token_auth_without_a_token_has_no_mechanism() {
-        let error = select_method(
-            &[auth("TOKEN", "DIGEST-MD5")],
-            "YARN_AM_RM_TOKEN",
-            &rm(),
-            None,
-            None,
-            None,
-            false,
-        )
-        .err()
-        .unwrap();
+        let error = select_method(&[auth("TOKEN", "DIGEST-MD5")], None, None, None, false)
+            .err()
+            .unwrap();
 
         assert!(matches!(error, crate::HadoopError::NoSASLMechanism));
     }
 
     #[test]
-    fn server_may_ask_a_token_client_for_simple_auth() {
-        let (selected, session) = select_method(
-            &[auth("SIMPLE", "")],
-            "YARN_AM_RM_TOKEN",
-            &rm(),
-            None,
-            None,
-            Some(token()),
-            false,
-        )
-        .unwrap();
-
-        assert_eq!(selected.method, "SIMPLE");
-        assert!(session.is_none());
+    fn response_length_is_bounded() {
+        assert_eq!(MAX_SASL_RESPONSE_LENGTH, 128 * 1024 * 1024);
     }
 }

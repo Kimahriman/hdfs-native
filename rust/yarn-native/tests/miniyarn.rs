@@ -151,7 +151,7 @@ fn client_fails_over_past_an_unreachable_resource_manager() {
 #[test]
 fn applications_survive_a_resource_manager_restart() {
     runtime().block_on(async {
-        let cluster = MiniYarn::with_features(&[YarnFeatures::Recovery])
+        let mut cluster = MiniYarn::with_features(&[YarnFeatures::Recovery])
             .expect("failed to start MiniYARNCluster");
         let conf_dir = tempfile::tempdir().unwrap();
         let client = client(cluster.client_config(), &conf_dir);
@@ -160,6 +160,7 @@ fn applications_survive_a_resource_manager_restart() {
 
         cluster
             .restart_resource_manager()
+            .await
             .expect("failed to restart the ResourceManager");
 
         // The client reconnects, and the recovered ResourceManager still knows the application
@@ -171,7 +172,7 @@ fn applications_survive_a_resource_manager_restart() {
 #[test]
 fn applications_survive_a_resource_manager_failover() {
     runtime().block_on(async {
-        let cluster =
+        let mut cluster =
             MiniYarn::with_features(&[YarnFeatures::HA]).expect("failed to start MiniYARNCluster");
         assert_eq!(cluster.resource_manager_addresses().len(), 2);
         let conf_dir = tempfile::tempdir().unwrap();
@@ -181,6 +182,7 @@ fn applications_survive_a_resource_manager_failover() {
 
         cluster
             .fail_over_resource_manager()
+            .await
             .expect("failed to fail over the ResourceManager");
 
         // rm0 is now standby, so the client has to move on to rm1

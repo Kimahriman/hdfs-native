@@ -13,6 +13,9 @@ use prost::Message;
 use rand::RngExt;
 use tokio::runtime::Handle;
 
+use hadoop_native::security::user::Token;
+
+use crate::client::sleep_on;
 use crate::config::Configuration;
 use crate::{Result, YarnError};
 
@@ -76,7 +79,9 @@ impl RpcProtocol {
 #[derive(Debug)]
 struct ProxyConnection {
     address: String,
-    inner: tokio::sync::Mutex<Option<RpcConnection<()>>>,
+    /// This endpoint's own token service, as tokens issued by it name it
+    endpoint_service: String,
+    inner: tokio::sync::Mutex<Option<Arc<RpcConnection<()>>>>,
     rpc_protocol: RpcProtocol,
     /// This endpoint's own token service, also looked up when a token isn't found under the
     /// protocol's token service, like Hadoop's token selectors do.
@@ -130,20 +135,26 @@ impl ProxyCallError {
 impl ProxyConnection {
     fn new(
         address: String,
+        endpoint_service: String,
         rpc_protocol: RpcProtocol,
         effective_user: Option<String>,
         auth: Option<Arc<ClientAuth>>,
         config: Arc<Configuration>,
         handle: Handle,
     ) -> Self {
-        let endpoint_service = config.token_service(&address);
-        let token_service_aliases = if endpoint_service == rpc_protocol.token_service {
-            Vec::new()
-        } else {
-            vec![endpoint_service]
-        };
+        // Tokens can name this endpoint by its resolved service, or by its configured address when
+        // the two differ, such as when `hadoop.security.token.service.use_ip` changed
+        let mut token_service_aliases = Vec::new();
+        for candidate in [endpoint_service.clone(), address.clone()] {
+            if candidate != rpc_protocol.token_service
+                && !token_service_aliases.contains(&candidate)
+            {
+                token_service_aliases.push(candidate);
+            }
+        }
         Self {
             address,
+            endpoint_service,
             inner: tokio::sync::Mutex::new(None),
             rpc_protocol,
             token_service_aliases,
@@ -161,12 +172,12 @@ impl ProxyConnection {
         write: bool,
     ) -> std::result::Result<Bytes, ProxyCallError> {
         for attempt in 0..2 {
-            let rpc_response = {
-                let mut connection = self.inner.lock().await;
-                match &mut *connection {
-                    Some(connection) if connection.is_alive() => (),
-                    cached => {
-                        *cached = Some(
+            let connection = {
+                let mut cached = self.inner.lock().await;
+                match cached.as_ref() {
+                    Some(connection) if connection.is_alive() => Arc::clone(connection),
+                    _ => {
+                        let connection = Arc::new(
                             RpcConnection::connect_with_token_service_aliases(
                                 &self.address,
                                 RpcConnectionOptions {
@@ -185,17 +196,29 @@ impl ProxyConnection {
                             .await
                             .map_err(|error| ProxyCallError::before_request(error.into()))?,
                         );
+                        *cached = Some(Arc::clone(&connection));
+                        connection
                     }
                 }
-
-                connection.as_ref().unwrap().call(method_name, message)
             };
 
-            match rpc_response.await.map_err(YarnError::from) {
+            match connection
+                .call(method_name, message)
+                .await
+                .map_err(YarnError::from)
+            {
                 Ok(bytes) => return Ok(bytes),
                 Err(YarnError::IOError(error)) if !write && attempt == 0 => {
                     warn!("IO error on YARN RPC call, retrying: {error:?}");
-                    *self.inner.lock().await = None;
+                    // Drop only the connection that failed. Other calls that failed on it may
+                    // already have reconnected, and that new connection is still good.
+                    let mut cached = self.inner.lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &connection))
+                    {
+                        *cached = None;
+                    }
                 }
                 Err(error) => return Err(ProxyCallError::after_request(error)),
             }
@@ -214,9 +237,11 @@ impl ProxyConnection {
 pub struct YarnProxy {
     connections: Vec<ProxyConnection>,
     current_active: AtomicUsize,
-    failover_max_attempts: u32,
+    /// Probes allowed in total: each attempt is a pass over every endpoint
+    max_probes: u32,
     failover_sleep_base_ms: u64,
     failover_sleep_max_ms: u64,
+    handle: Handle,
 }
 
 impl YarnProxy {
@@ -257,9 +282,15 @@ impl YarnProxy {
             ));
         }
 
+        // Each endpoint's token service is looked up once. Resolving host names can block, so
+        // callers on async threads build the client on the blocking pool.
+        let endpoint_services: Vec<String> = addresses
+            .iter()
+            .map(|address| config.token_service(address))
+            .collect();
         let rpc_protocol = if rpc_protocol.token_service.is_empty() {
             RpcProtocol {
-                token_service: config.rm_token_service(&addresses),
+                token_service: endpoint_services.join(","),
                 ..rpc_protocol
             }
         } else {
@@ -268,9 +299,11 @@ impl YarnProxy {
 
         let connections: Vec<ProxyConnection> = addresses
             .into_iter()
-            .map(|address| {
+            .zip(endpoint_services)
+            .map(|(address, endpoint_service)| {
                 ProxyConnection::new(
                     address,
+                    endpoint_service,
                     rpc_protocol.clone(),
                     effective_user.clone(),
                     auth.clone(),
@@ -280,22 +313,34 @@ impl YarnProxy {
             })
             .collect();
 
-        let failover_max_attempts = config
-            .failover_max_attempts()
-            .max(connections.len().saturating_sub(1).min(u32::MAX as usize) as u32);
+        // Try every endpoint at least once, even when the configured attempts are fewer
+        let passes = config
+            .failover_max_attempts()?
+            .max(connections.len().saturating_sub(1) as u32)
+            .max(1);
+        let max_probes = passes.saturating_mul(connections.len() as u32);
 
         Ok(Self {
             connections,
             current_active: AtomicUsize::new(0),
-            failover_max_attempts,
+            max_probes,
             failover_sleep_base_ms: config.failover_sleep_base_ms(),
             failover_sleep_max_ms: config.failover_sleep_max_ms(),
+            handle,
         })
     }
 
     /// The service name for tokens to these servers, which covers all of them.
     pub fn token_service(&self) -> &str {
         &self.connections[0].rpc_protocol.token_service
+    }
+
+    /// Whether a token was issued by one of these servers, which names it by its service.
+    pub(crate) fn token_is_for_servers(&self, token: &Token) -> bool {
+        self.connections.iter().any(|connection| {
+            token.covers_service(&connection.endpoint_service)
+                || token.covers_service(&connection.address)
+        })
     }
 
     /// Call a protocol method with a protobuf request and decode its protobuf response.
@@ -350,7 +395,7 @@ impl YarnProxy {
                 Err(error) if write && !is_safe_write_failover_error(&error) => {
                     return Err(error.into_error());
                 }
-                Err(error) if failovers >= self.failover_max_attempts => {
+                Err(error) if failovers >= self.max_probes => {
                     return Err(error.into_error());
                 }
                 Err(error) => {
@@ -358,12 +403,18 @@ impl YarnProxy {
                         warn!("YARN ResourceManager RPC failed: {:?}", error.error());
                     }
                     failovers += 1;
-                    if failovers.is_multiple_of(self.connections.len() as u32) {
-                        tokio::time::sleep(exponential_failover_sleep(
-                            self.failover_sleep_base_ms,
-                            self.failover_sleep_max_ms,
-                            failovers / self.connections.len() as u32,
-                        ))
+                    let endpoints = self.connections.len() as u32;
+                    if failovers.is_multiple_of(endpoints) {
+                        // Back off once per pass over the endpoints, starting at the base delay
+                        let pass = failovers / endpoints;
+                        sleep_on(
+                            &self.handle,
+                            exponential_failover_sleep(
+                                self.failover_sleep_base_ms,
+                                self.failover_sleep_max_ms,
+                                pass - 1,
+                            ),
+                        )
                         .await;
                     }
                     connection_index = (connection_index + 1) % self.connections.len();
@@ -405,7 +456,8 @@ fn is_authentication_error(error: &YarnError) -> bool {
 fn is_non_retriable_rpc_error(error: &YarnError) -> bool {
     matches!(
         error,
-        YarnError::RPCError(exception, _) if !is_retriable(exception)
+        YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _)
+            if !is_retriable(exception)
     )
 }
 
@@ -433,11 +485,14 @@ fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
     )
 }
 
+/// The delay after `round` full passes over the endpoints. Like Hadoop's exponential retry
+/// policy, the delay is capped first and then jittered by [0.5, 1.5), so retrying clients spread
+/// out instead of all waking at the cap.
 fn exponential_failover_sleep(base_ms: u64, max_ms: u64, round: u32) -> Duration {
     let factor = 1u64 << round.min(32);
-    let uncapped = base_ms.saturating_mul(factor);
-    let jittered = (uncapped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
-    Duration::from_millis(jittered.min(max_ms))
+    let capped = base_ms.saturating_mul(factor).min(max_ms);
+    let jittered = (capped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
+    Duration::from_millis(jittered)
 }
 
 #[cfg(test)]
@@ -518,8 +573,9 @@ mod tests {
         let next = exponential_failover_sleep(500, 15_000, 1);
         assert!((Duration::from_millis(500)..Duration::from_millis(1_500)).contains(&next));
 
+        // Capped at 15s, then jittered up to 1.5x
         let capped = exponential_failover_sleep(500, 15_000, 10);
-        assert!(capped <= Duration::from_millis(15_000));
+        assert!((Duration::from_millis(7_500)..Duration::from_millis(22_500)).contains(&capped));
     }
 
     #[test]
@@ -553,7 +609,8 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(proxy.failover_max_attempts, 1);
+            // Each of the two endpoints is tried at least once
+            assert_eq!(proxy.max_probes, 2);
         });
     }
 

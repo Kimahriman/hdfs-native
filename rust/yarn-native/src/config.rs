@@ -93,27 +93,29 @@ impl Configuration {
             .collect()
     }
 
-    pub(crate) fn failover_max_attempts(&self) -> u32 {
+    pub(crate) fn failover_max_attempts(&self) -> Result<u32> {
         if let Some(value) = self
             .get(CLIENT_FAILOVER_MAX_ATTEMPTS)
             .and_then(|value| value.trim().parse::<i64>().ok())
         {
             if value < 0 {
-                return u32::MAX;
+                return Ok(u32::MAX);
             }
-            return (value as u64).min(u64::from(u32::MAX)) as u32;
-        }
-
-        if let Some(attempts) = self.get_u64_option(CLIENT_FAILOVER_MAX_ATTEMPTS) {
-            return attempts.min(u64::from(u32::MAX)) as u32;
+            return Ok((value as u64).min(u64::from(u32::MAX)) as u32);
         }
 
         let max_wait = self
             .get(RM_CONNECT_MAX_WAIT_MS)
             .and_then(|value| value.trim().parse::<i64>().ok())
             .unwrap_or(DEFAULT_RM_CONNECT_MAX_WAIT_MS as i64);
+        // As in Hadoop's RMProxy, -1 means wait forever and other negative values are invalid
+        if max_wait == -1 {
+            return Ok(u32::MAX);
+        }
         if max_wait < 0 {
-            return u32::MAX;
+            return Err(YarnError::InvalidArgument(format!(
+                "{RM_CONNECT_MAX_WAIT_MS} must be -1 or a non-negative number of milliseconds"
+            )));
         }
 
         let retry_interval = if self.get_boolean(RM_HA_ENABLED, false) {
@@ -122,7 +124,7 @@ impl Configuration {
             self.rm_connect_retry_interval_ms()
         }
         .max(1);
-        (max_wait as u64 / retry_interval).min(u64::from(u32::MAX)) as u32
+        Ok((max_wait as u64 / retry_interval).min(u64::from(u32::MAX)) as u32)
     }
 
     pub(crate) fn failover_sleep_base_ms(&self) -> u64 {
@@ -145,7 +147,11 @@ impl Configuration {
     /// or killed.
     pub(crate) fn poll_interval(&self) -> Duration {
         let legacy = self.get_u64(LEGACY_POLL_INTERVAL_MS, DEFAULT_POLL_INTERVAL_MS);
-        Duration::from_millis(self.get_u64(POLL_INTERVAL_MS, legacy))
+        // Zero would poll in a tight loop, so, as in Hadoop, it means the default
+        match self.get_u64(POLL_INTERVAL_MS, legacy) {
+            0 => Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+            millis => Duration::from_millis(millis),
+        }
     }
 
     /// How long to wait for an application to be submitted or killed. Negative or unset means
@@ -155,14 +161,6 @@ impl Configuration {
             .and_then(|value| value.trim().parse::<i64>().ok())
             .filter(|millis| *millis >= 0)
             .map(|millis| Duration::from_millis(millis as u64))
-    }
-
-    pub(crate) fn rm_token_service(&self, addresses: &[String]) -> String {
-        addresses
-            .iter()
-            .map(|address| self.token_service(address))
-            .collect::<Vec<_>>()
-            .join(",")
     }
 
     fn get_u64(&self, key: &str, default: u64) -> u64 {
@@ -341,12 +339,12 @@ mod tests {
     #[test]
     fn failover_settings_use_yarn_defaults_and_overrides() {
         let defaults = config(&[]);
-        assert_eq!(defaults.failover_max_attempts(), 30);
+        assert_eq!(defaults.failover_max_attempts().unwrap(), 30);
         assert_eq!(defaults.failover_sleep_base_ms(), 30_000);
         assert_eq!(defaults.failover_sleep_max_ms(), 30_000);
 
         let ha_defaults = config(&[(RM_HA_ENABLED, "true"), (RM_HA_IDS, "rm1")]);
-        assert_eq!(ha_defaults.failover_max_attempts(), 30);
+        assert_eq!(ha_defaults.failover_max_attempts().unwrap(), 30);
         assert_eq!(ha_defaults.failover_sleep_base_ms(), 30_000);
         assert_eq!(ha_defaults.failover_sleep_max_ms(), 30_000);
 
@@ -354,10 +352,12 @@ mod tests {
             (RM_CONNECT_MAX_WAIT_MS, "90000"),
             (RM_CONNECT_RETRY_INTERVAL_MS, "30000"),
         ]);
-        assert_eq!(bounded.failover_max_attempts(), 3);
+        assert_eq!(bounded.failover_max_attempts().unwrap(), 3);
         assert_eq!(bounded.failover_sleep_base_ms(), 30_000);
         assert_eq!(
-            config(&[(RM_CONNECT_MAX_WAIT_MS, "-1")]).failover_max_attempts(),
+            config(&[(RM_CONNECT_MAX_WAIT_MS, "-1")])
+                .failover_max_attempts()
+                .unwrap(),
             u32::MAX
         );
         assert_eq!(
@@ -366,7 +366,8 @@ mod tests {
                 (RM_HA_IDS, "rm1"),
                 (CLIENT_FAILOVER_MAX_ATTEMPTS, "-1"),
             ])
-            .failover_max_attempts(),
+            .failover_max_attempts()
+            .unwrap(),
             u32::MAX
         );
 
@@ -375,34 +376,47 @@ mod tests {
             (CLIENT_FAILOVER_SLEEP_BASE_MS, "25"),
             (CLIENT_FAILOVER_SLEEP_MAX_MS, "100"),
         ]);
-        assert_eq!(overrides.failover_max_attempts(), 3);
+        assert_eq!(overrides.failover_max_attempts().unwrap(), 3);
         assert_eq!(overrides.failover_sleep_base_ms(), 25);
         assert_eq!(overrides.failover_sleep_max_ms(), 100);
     }
 
     #[test]
     fn resource_manager_token_services_follow_hadoop_ip_setting() {
+        trait TokenServiceFor {
+            fn token_service_for(&self, addresses: &[String]) -> String;
+        }
+        impl TokenServiceFor for Configuration {
+            fn token_service_for(&self, addresses: &[String]) -> String {
+                addresses
+                    .iter()
+                    .map(|address| self.token_service(address))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        }
+
         let addresses = vec!["127.0.0.1:8032".to_owned(), "127.0.0.2:8032".to_owned()];
         assert_eq!(
-            config(&[]).rm_token_service(&addresses),
+            config(&[]).token_service_for(&addresses),
             "127.0.0.1:8032,127.0.0.2:8032"
         );
         assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).rm_token_service(&addresses),
+            config(&[(TOKEN_SERVICE_USE_IP, "false")]).token_service_for(&addresses),
             "127.0.0.1:8032,127.0.0.2:8032"
         );
         let hostnames = vec!["rm1.example:8032".to_owned(), "rm2.example:8032".to_owned()];
         assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).rm_token_service(&hostnames),
+            config(&[(TOKEN_SERVICE_USE_IP, "false")]).token_service_for(&hostnames),
             "rm1.example:8032,rm2.example:8032"
         );
         assert_eq!(
-            config(&[]).rm_token_service(&["localhost:8032".to_owned()]),
+            config(&[]).token_service_for(&["localhost:8032".to_owned()]),
             "127.0.0.1:8032"
         );
         assert_eq!(
             config(&[(TOKEN_SERVICE_USE_IP, "false")])
-                .rm_token_service(&["localhost:8032".to_owned()]),
+                .token_service_for(&["localhost:8032".to_owned()]),
             "localhost:8032"
         );
     }

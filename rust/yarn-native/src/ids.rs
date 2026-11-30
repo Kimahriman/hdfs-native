@@ -15,6 +15,8 @@ const CONTAINER_PREFIX: &str = "container";
 const EPOCH_PREFIX: char = 'e';
 /// The low 40 bits of a container ID hold its sequence number; the rest hold the RM epoch.
 const CONTAINER_ID_BITMASK: i64 = 0xff_ffff_ffff;
+/// Container epochs are 24-bit unsigned numbers, which fill the bits above the sequence number.
+const CONTAINER_EPOCH_MAX: i64 = 0xff_ffff;
 
 fn invalid(kind: &str, value: &str) -> YarnError {
     YarnError::InvalidArgument(format!("invalid {kind} {value:?}"))
@@ -179,16 +181,31 @@ pub struct ContainerId {
 }
 
 impl ContainerId {
+    /// Create a container ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `epoch` is outside `0..=0xff_ffff`, or `sequence` is outside
+    /// `0..=0xff_ffff_ffff`, since either would overlap the other field.
     pub fn new(application_attempt_id: ApplicationAttemptId, epoch: i64, sequence: i64) -> Self {
+        assert!(
+            (0..=CONTAINER_EPOCH_MAX).contains(&epoch),
+            "container epoch {epoch} is out of range"
+        );
+        assert!(
+            (0..=CONTAINER_ID_BITMASK).contains(&sequence),
+            "container sequence {sequence} is out of range"
+        );
         Self {
             application_attempt_id,
-            id: (epoch << 40) | (sequence & CONTAINER_ID_BITMASK),
+            id: (epoch << 40) | sequence,
         }
     }
 
     /// The ResourceManager epoch the container was allocated in.
     pub fn epoch(&self) -> i64 {
-        self.id >> 40
+        // Unsigned, so an epoch with the top bit set isn't read as negative
+        ((self.id as u64) >> 40) as i64
     }
 
     /// The container's sequence number within its application attempt.
@@ -223,13 +240,16 @@ impl FromStr for ContainerId {
         if parts.next() != Some(CONTAINER_PREFIX) {
             return Err(invalid(KIND, value));
         }
-        let epoch = match parts.peek() {
+        let epoch: i64 = match parts.peek() {
             Some(part) if part.starts_with(EPOCH_PREFIX) => {
                 let epoch = parts.next().map(|part| &part[1..]);
                 parse_number(KIND, value, epoch)?
             }
             _ => 0,
         };
+        if epoch > CONTAINER_EPOCH_MAX {
+            return Err(invalid(KIND, value));
+        }
         let cluster_timestamp = parse_number(KIND, value, parts.next())?;
         let id = parse_number(KIND, value, parts.next())?;
         let attempt_id = parse_number(KIND, value, parts.next())?;
@@ -301,7 +321,12 @@ impl FromStr for NodeId {
             .rsplit_once(':')
             .filter(|(host, _)| !host.is_empty())
             .ok_or_else(|| invalid("node ID", value))?;
-        Ok(Self::new(host, parse_number("node ID", value, Some(port))?))
+        // Ports are 16-bit, and port 0 isn't one a server listens on
+        let port: u16 = parse_number("node ID", value, Some(port))?;
+        if port == 0 {
+            return Err(invalid("node ID", value));
+        }
+        Ok(Self::new(host, i32::from(port)))
     }
 }
 
@@ -389,5 +414,33 @@ mod tests {
         assert_eq!(id.to_string(), "nm.example.com:45454");
         assert!(":1".parse::<NodeId>().is_err());
         assert!("host".parse::<NodeId>().is_err());
+    }
+
+    #[test]
+    fn container_epochs_are_unsigned_and_bounded() {
+        // An epoch with the top bit of its 24 bits set is still positive
+        let id: ContainerId = "container_e8388608_1410901177871_0001_01_000005"
+            .parse()
+            .unwrap();
+        assert_eq!(id.epoch(), 8_388_608);
+        assert_eq!(id.sequence(), 5);
+        assert_eq!(
+            id.to_string(),
+            "container_e8388608_1410901177871_0001_01_000005"
+        );
+
+        // Epochs beyond 24 bits would overwrite the other fields
+        assert!(
+            "container_e16777216_1410901177871_0001_01_000005"
+                .parse::<ContainerId>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn node_ports_are_16_bit() {
+        assert!("host:8042".parse::<NodeId>().is_ok());
+        assert!("host:65536".parse::<NodeId>().is_err());
+        assert!("host:0".parse::<NodeId>().is_err());
     }
 }

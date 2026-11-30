@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use hadoop_native::security::user::Token;
+
 use crate::ids::{ApplicationAttemptId, ApplicationId, ContainerId, NodeId};
 use crate::proto::yarn::{
     ApplicationAttemptReportProto, ApplicationReportProto, ApplicationSubmissionContextProto,
@@ -19,6 +21,7 @@ macro_rules! proto_enum {
     ) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum $name {
             $($variant),+
         }
@@ -129,6 +132,7 @@ proto_enum! {
 
 /// An amount of memory and CPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Resource {
     pub memory_mb: i64,
     pub vcores: i32,
@@ -169,6 +173,7 @@ fn priority_proto(value: i32) -> Option<PriorityProto> {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ApplicationReport {
     pub application_id: ApplicationId,
     pub current_attempt_id: Option<ApplicationAttemptId>,
@@ -192,6 +197,9 @@ pub struct ApplicationReport {
     pub launch_time: i64,
     pub start_time: i64,
     pub finish_time: i64,
+    /// The AMRMToken for an unmanaged application's current attempt, which the submitter needs to
+    /// run its ApplicationMaster. The ResourceManager only returns it to the submitting user.
+    pub am_rm_token: Option<Token>,
 }
 
 impl From<ApplicationReportProto> for ApplicationReport {
@@ -218,11 +226,13 @@ impl From<ApplicationReportProto> for ApplicationReport {
             original_tracking_url: value.original_tracking_url.unwrap_or_default(),
             application_type: value.application_type.unwrap_or_default(),
             tags: value.application_tags,
+            am_rm_token: value.am_rm_token.map(Token::from),
         }
     }
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ApplicationAttemptReport {
     pub attempt_id: ApplicationAttemptId,
     pub state: ApplicationAttemptState,
@@ -252,6 +262,7 @@ impl From<ApplicationAttemptReportProto> for ApplicationAttemptReport {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ContainerReport {
     pub container_id: ContainerId,
     pub node_id: NodeId,
@@ -283,6 +294,7 @@ impl From<ContainerReportProto> for ContainerReport {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NodeReport {
     pub node_id: NodeId,
     pub state: NodeState,
@@ -314,6 +326,7 @@ impl From<NodeReportProto> for NodeReport {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClusterMetrics {
     pub num_node_managers: i32,
     pub num_active_node_managers: i32,
@@ -341,6 +354,7 @@ impl From<YarnClusterMetricsProto> for ClusterMetrics {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct QueueInfo {
     pub queue_name: String,
     pub queue_path: String,
@@ -372,6 +386,7 @@ impl From<QueueInfoProto> for QueueInfo {
 
 /// How to start a container, such as an application's ApplicationMaster.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ContainerLaunchContext {
     /// Shell commands to run, joined with spaces. `<LOG_DIR>` is replaced with the
     /// container's log directory.
@@ -412,6 +427,7 @@ impl From<ContainerLaunchContext> for ContainerLaunchContextProto {
 
 /// Describes an application to submit to the ResourceManager.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ApplicationSubmissionContext {
     pub application_id: ApplicationId,
     pub name: String,
