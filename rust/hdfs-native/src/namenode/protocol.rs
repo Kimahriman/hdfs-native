@@ -8,15 +8,25 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::Result;
 use crate::acl::{AclEntry, FsAction};
 use crate::namenode::proxy::NameServiceProxy;
+use crate::proto::common;
 use crate::proto::hdfs::{
     self, DataEncryptionKeyProto, FsServerDefaultsProto, GetDataEncryptionKeyResponseProto,
     acl_entry_proto::FsActionProto,
 };
+use crate::{Result, Token};
 
 const LEASE_RENEWAL_INTERVAL_SECS: u64 = 30;
+
+fn delegation_token_proto(token: &Token) -> common::TokenProto {
+    common::TokenProto {
+        identifier: token.identifier().to_vec(),
+        password: token.password().to_vec(),
+        kind: token.kind().to_owned(),
+        service: token.service().to_owned(),
+    }
+}
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct LeasedFile {
@@ -63,6 +73,22 @@ impl NamenodeProtocol {
     {
         debug!("{} request: {:?}", method_name, message);
 
+        let decoded = self.call_inner(method_name, message, write).await?;
+        debug!("{method_name} response: {decoded:?}");
+        Ok(decoded)
+    }
+
+    /// Sends an RPC and decodes the response without logging the payload.
+    async fn call_inner<Req, Res>(
+        &self,
+        method_name: &'static str,
+        message: Req,
+        write: bool,
+    ) -> Result<Res>
+    where
+        Req: Message,
+        Res: Message + Default,
+    {
         let response = self
             .proxy
             .call(
@@ -71,11 +97,52 @@ impl NamenodeProtocol {
                 write,
             )
             .await?;
+        Ok(Res::decode_length_delimited(response)?)
+    }
 
-        let decoded = Res::decode_length_delimited(response)?;
-        debug!("{} response: {:?}", method_name, decoded);
+    /// The service name of delegation tokens issued by this NameNode or name service.
+    pub(crate) async fn token_service(&self) -> Result<String> {
+        self.proxy.token_service().await
+    }
 
-        Ok(decoded)
+    /// Identifies this name service without resolving any address.
+    pub(crate) fn service_key(&self) -> &str {
+        self.proxy.service_key()
+    }
+
+    pub(crate) async fn matches_token_service(&self, service: &str) -> Result<bool> {
+        self.proxy.matches_token_service(service).await
+    }
+
+    pub(crate) async fn get_delegation_token(
+        &self,
+        renewer: &str,
+    ) -> Result<common::GetDelegationTokenResponseProto> {
+        let message = common::GetDelegationTokenRequestProto {
+            renewer: renewer.to_string(),
+        };
+        self.call_inner("getDelegationToken", message, true).await
+    }
+
+    pub(crate) async fn renew_delegation_token(
+        &self,
+        token: &Token,
+    ) -> Result<common::RenewDelegationTokenResponseProto> {
+        let message = common::RenewDelegationTokenRequestProto {
+            token: delegation_token_proto(token),
+        };
+        self.call_inner("renewDelegationToken", message, true).await
+    }
+
+    pub(crate) async fn cancel_delegation_token(
+        &self,
+        token: &Token,
+    ) -> Result<common::CancelDelegationTokenResponseProto> {
+        let message = common::CancelDelegationTokenRequestProto {
+            token: delegation_token_proto(token),
+        };
+        self.call_inner("cancelDelegationToken", message, true)
+            .await
     }
 
     pub(crate) async fn get_file_info(&self, src: &str) -> Result<hdfs::GetFileInfoResponseProto> {

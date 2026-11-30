@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use crate::{HadoopError, Result};
 const HADOOP_CONF_DIR: &str = "HADOOP_CONF_DIR";
 const HADOOP_HOME: &str = "HADOOP_HOME";
 const HADOOP_SECURITY_AUTHENTICATION: &str = "hadoop.security.authentication";
+const TOKEN_SERVICE_USE_IP: &str = "hadoop.security.token.service.use_ip";
 const IPC_CLIENT_CONNECT_TIMEOUT: &str = "ipc.client.connect.timeout";
 const DEFAULT_IPC_CLIENT_CONNECT_TIMEOUT_MILLIS: u64 = 20_000;
 const IPC_CLIENT_RPC_TIMEOUT: &str = "ipc.client.rpc-timeout.ms";
@@ -74,6 +76,29 @@ impl Configuration {
         self.get(key)
             .map(|value| value.eq_ignore_ascii_case("true"))
             .unwrap_or(default)
+    }
+
+    /// Builds a token service name from a host and port, as Hadoop's
+    /// `SecurityUtil.buildTokenService` does. Uses the resolved IP address when
+    /// `hadoop.security.token.service.use_ip` is enabled and resolution succeeds.
+    pub fn token_service(&self, address: &str) -> String {
+        if self.get_boolean(TOKEN_SERVICE_USE_IP, true)
+            && let Ok(addresses) = address.to_socket_addrs()
+        {
+            // Prefer IPv4 when a hostname resolves to both families, matching Java's default
+            // InetAddress preference.
+            let mut first = None;
+            for resolved in addresses {
+                if resolved.is_ipv4() {
+                    return resolved.to_string();
+                }
+                first.get_or_insert(resolved);
+            }
+            if let Some(resolved) = first {
+                return resolved.to_string();
+            }
+        }
+        address.to_ascii_lowercase()
     }
 
     /// Whether Hadoop security is configured with a non-simple mechanism.
@@ -273,6 +298,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.get("example.key"), Some("value"));
+    }
+
+    #[test]
+    fn token_services_lowercase_hostnames() {
+        let config = Configuration::new(
+            None,
+            Some(HashMap::from([(
+                super::TOKEN_SERVICE_USE_IP.to_owned(),
+                "false".to_owned(),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            config.token_service("NameNode.EXAMPLE:8020"),
+            "namenode.example:8020"
+        );
     }
 
     #[test]

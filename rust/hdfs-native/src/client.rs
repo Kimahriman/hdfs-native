@@ -18,7 +18,7 @@ use crate::file::{FileReader, FileWriter};
 use crate::namenode::protocol::NamenodeProtocol;
 use crate::namenode::proxy::NameServiceProxy;
 use crate::proto::hdfs::hdfs_file_status_proto::FileType;
-use hadoop_native::security::user::User;
+use hadoop_native::security::user::{Token, User};
 use hadoop_native::security::{ClientAuth, KerberosCredentials};
 
 use crate::glob::{GlobPattern, expand_glob, get_path_components, unescape_component};
@@ -1260,6 +1260,91 @@ impl Client {
         Ok(())
     }
 
+    /// The NameNode protocols this client uses, one per name service. A viewfs mount table can
+    /// link several paths to the same name service.
+    fn namenode_protocols(&self) -> Vec<&Arc<NamenodeProtocol>> {
+        let mut protocols: Vec<&Arc<NamenodeProtocol>> = Vec::new();
+        for link in self
+            .mount_table
+            .mounts
+            .iter()
+            .chain(std::iter::once(&self.mount_table.fallback))
+        {
+            if !protocols
+                .iter()
+                .any(|protocol| protocol.service_key() == link.protocol.service_key())
+            {
+                protocols.push(&link.protocol);
+            }
+        }
+        protocols
+    }
+
+    /// The protocol of the name service that issued `token`.
+    async fn namenode_protocol_for_token(&self, token: &Token) -> Result<&Arc<NamenodeProtocol>> {
+        const TOKEN_KIND: &str = "HDFS_DELEGATION_TOKEN";
+        if token.kind() != TOKEN_KIND {
+            return Err(HdfsError::InvalidArgument(format!(
+                "Expected an {TOKEN_KIND} token, got {}",
+                token.kind()
+            )));
+        }
+        for protocol in self.namenode_protocols() {
+            if protocol.matches_token_service(token.service()).await? {
+                return Ok(protocol);
+            }
+        }
+        Err(HdfsError::InvalidArgument(format!(
+            "Token for service {} was not issued by a NameNode this client uses",
+            token.service()
+        )))
+    }
+
+    /// Get a delegation token from each name service this client uses that `renewer` may renew,
+    /// like Hadoop's `FileSystem.addDelegationTokens`. A client for an `hdfs://` URL requests
+    /// one token. A ViewFS client requests one per name service in its mount table. Name services
+    /// that issue no token are skipped, so the result can be empty.
+    ///
+    /// Secure NameNodes require clients to authenticate with Kerberos to issue delegation tokens.
+    /// Each token's service is set so that clients find it in a token file named by
+    /// `HADOOP_TOKEN_FILE_LOCATION`: `ha-hdfs:<nameservice>` for a logical name service, or
+    /// the NameNode's address and port. Direct NameNode addresses use IPs by default and can
+    /// use hostnames with `hadoop.security.token.service.use_ip=false`.
+    pub async fn get_delegation_tokens(&self, renewer: &str) -> Result<Vec<Token>> {
+        let mut tokens = Vec::new();
+        for protocol in self.namenode_protocols() {
+            let Some(token) = protocol.get_delegation_token(renewer).await?.token else {
+                continue;
+            };
+            let mut token = Token::from(token);
+            token.set_service(protocol.token_service().await?);
+            tokens.push(token);
+        }
+        Ok(tokens)
+    }
+
+    /// Extend the lifetime of a delegation token issued by one of this client's name services,
+    /// returning its new expiry time in milliseconds since the epoch. Only the token's renewer
+    /// may renew it, and never beyond its maximum lifetime.
+    pub async fn renew_delegation_token(&self, token: &Token) -> Result<u64> {
+        let response = self
+            .namenode_protocol_for_token(token)
+            .await?
+            .renew_delegation_token(token)
+            .await?;
+        Ok(response.new_expiry_time)
+    }
+
+    /// Cancel a delegation token issued by one of this client's name services, so it can no
+    /// longer be used.
+    pub async fn cancel_delegation_token(&self, token: &Token) -> Result<()> {
+        self.namenode_protocol_for_token(token)
+            .await?
+            .cancel_delegation_token(token)
+            .await?;
+        Ok(())
+    }
+
     /// Get all file statuses matching the glob `pattern`. Supports Hadoop-style globbing
     /// which only applies to individual components of a path.
     pub async fn glob_status(&self, pattern: &str) -> Result<Vec<FileStatus>> {
@@ -1686,9 +1771,13 @@ mod test {
         let client = ClientBuilder::new()
             .with_config_dir(temp_dir.path().to_string_lossy().into_owned())
             .build_async()
-            .await;
+            .await
+            .unwrap();
 
-        assert!(client.is_ok());
+        assert!(matches!(
+            &client.rt_holder,
+            super::RuntimeHolder::Default(runtime) if runtime.get().is_none()
+        ));
     }
 
     #[test]
@@ -1712,6 +1801,108 @@ mod test {
 
         let link = MountLink::new("", "", protocol);
         assert_eq!(link.resolve("/").unwrap(), "/");
+    }
+
+    #[tokio::test]
+    async fn delegation_tokens_target_unique_viewfs_name_services() {
+        let client = ClientBuilder::new()
+            .with_url("viewfs://cluster")
+            .with_config([
+                (
+                    "fs.viewfs.mounttable.cluster.link./one",
+                    "hdfs://127.0.0.1:9000/one",
+                ),
+                (
+                    "fs.viewfs.mounttable.cluster.link./two",
+                    "hdfs://127.0.0.1:9000/two",
+                ),
+                (
+                    "fs.viewfs.mounttable.cluster.linkFallback",
+                    "hdfs://127.0.0.1:9001",
+                ),
+            ])
+            .build()
+            .unwrap();
+
+        let mut services = Vec::new();
+        for protocol in client.namenode_protocols() {
+            services.push(protocol.token_service().await.unwrap());
+        }
+        services.sort_unstable();
+        assert_eq!(services, ["127.0.0.1:9000", "127.0.0.1:9001"]);
+    }
+
+    #[tokio::test]
+    async fn delegation_token_routing_accepts_hostname_and_ha_endpoint_aliases() {
+        let direct = ClientBuilder::new()
+            .with_url("hdfs://localhost:8020")
+            .with_config([("hadoop.security.token.service.use_ip", "true")])
+            .build()
+            .unwrap();
+        let legacy_token =
+            super::Token::new(vec![], vec![], "HDFS_DELEGATION_TOKEN", "localhost:8020");
+        let protocol = direct
+            .namenode_protocol_for_token(&legacy_token)
+            .await
+            .unwrap();
+        assert_ne!(
+            protocol.token_service().await.unwrap(),
+            legacy_token.service()
+        );
+
+        let ha = ClientBuilder::new()
+            .with_url("hdfs://cluster")
+            .with_config([
+                ("dfs.ha.namenodes.cluster", "nn1,nn2"),
+                ("dfs.namenode.rpc-address.cluster.nn1", "127.0.0.1:8020"),
+                ("dfs.namenode.rpc-address.cluster.nn2", "localhost:8021"),
+                ("hadoop.security.token.service.use_ip", "true"),
+            ])
+            .build()
+            .unwrap();
+        for service in ["127.0.0.1:8020", "127.0.0.1:8021", "localhost:8021"] {
+            let mut endpoint_token = legacy_token.clone();
+            endpoint_token.set_service(service);
+            let protocol = ha
+                .namenode_protocol_for_token(&endpoint_token)
+                .await
+                .unwrap();
+            assert_eq!(protocol.token_service().await.unwrap(), "ha-hdfs:cluster");
+        }
+    }
+
+    #[test]
+    fn building_a_client_does_not_resolve_namenode_addresses() {
+        // A host under the reserved .invalid TLD never resolves, so a lookup would only fall
+        // back to the hostname. The service key must be the unresolved address either way, and
+        // building must not need DNS at all.
+        let client = ClientBuilder::new()
+            .with_url("hdfs://namenode.invalid:8020")
+            .build()
+            .unwrap();
+        let keys: Vec<_> = client
+            .namenode_protocols()
+            .into_iter()
+            .map(|protocol| protocol.service_key().to_owned())
+            .collect();
+        assert_eq!(keys, ["namenode.invalid:8020"]);
+    }
+
+    #[tokio::test]
+    async fn delegation_token_operations_reject_non_hdfs_tokens() {
+        let client = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:8020")
+            .build()
+            .unwrap();
+        let token = super::Token::new(vec![], vec![], "KMS_DT", "127.0.0.1:8020");
+        assert!(matches!(
+            client.renew_delegation_token(&token).await,
+            Err(super::HdfsError::InvalidArgument(message)) if message.contains("KMS_DT")
+        ));
+        assert!(matches!(
+            client.cancel_delegation_token(&token).await,
+            Err(super::HdfsError::InvalidArgument(message)) if message.contains("KMS_DT")
+        ));
     }
 
     #[test]

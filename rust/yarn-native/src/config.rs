@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, ToSocketAddrs};
+use std::net::Ipv6Addr;
 use std::ops::Deref;
 
 use hadoop_native::config::Configuration as HadoopConfiguration;
@@ -12,7 +12,6 @@ pub const RM_HA_ENABLED: &str = "yarn.resourcemanager.ha.enabled";
 pub const RM_HA_IDS: &str = "yarn.resourcemanager.ha.rm-ids";
 const RM_CONNECT_MAX_WAIT_MS: &str = "yarn.resourcemanager.connect.max-wait.ms";
 const RM_CONNECT_RETRY_INTERVAL_MS: &str = "yarn.resourcemanager.connect.retry-interval.ms";
-const TOKEN_SERVICE_USE_IP: &str = "hadoop.security.token.service.use_ip";
 pub const CLIENT_FAILOVER_MAX_ATTEMPTS: &str = "yarn.client.failover-max-attempts";
 pub const CLIENT_FAILOVER_SLEEP_BASE_MS: &str = "yarn.client.failover-sleep-base-ms";
 pub const CLIENT_FAILOVER_SLEEP_MAX_MS: &str = "yarn.client.failover-sleep-max-ms";
@@ -144,26 +143,6 @@ impl Configuration {
             .join(",")
     }
 
-    fn token_service(&self, address: &str) -> String {
-        if self.get_boolean(TOKEN_SERVICE_USE_IP, true)
-            && let Ok(addresses) = address.to_socket_addrs()
-        {
-            // Prefer IPv4 when a hostname resolves to both families, matching Java's default
-            // InetAddress preference.
-            let mut first = None;
-            for resolved in addresses {
-                if resolved.is_ipv4() {
-                    return resolved.to_string();
-                }
-                first.get_or_insert(resolved);
-            }
-            if let Some(resolved) = first {
-                return resolved.to_string();
-            }
-        }
-        address.to_owned()
-    }
-
     fn get_u64(&self, key: &str, default: u64) -> u64 {
         self.get_u64_option(key).unwrap_or(default)
     }
@@ -252,8 +231,10 @@ mod tests {
     use super::{
         CLIENT_FAILOVER_MAX_ATTEMPTS, CLIENT_FAILOVER_SLEEP_BASE_MS, CLIENT_FAILOVER_SLEEP_MAX_MS,
         Configuration, RM_ADDRESS, RM_CONNECT_MAX_WAIT_MS, RM_CONNECT_RETRY_INTERVAL_MS,
-        RM_HA_ENABLED, RM_HA_IDS, RM_HOSTNAME, TOKEN_SERVICE_USE_IP, normalize_address,
+        RM_HA_ENABLED, RM_HA_IDS, RM_HOSTNAME, normalize_address,
     };
+
+    const TOKEN_SERVICE_USE_IP: &str = "hadoop.security.token.service.use_ip";
 
     fn config(settings: &[(&str, &str)]) -> Configuration {
         Configuration::new(
