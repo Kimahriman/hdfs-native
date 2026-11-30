@@ -3157,7 +3157,9 @@ dependencies = [
  "prost-build",
  "protobuf-src",
  "rand",
+ "roxmltree",
  "tempfile",
+ "thiserror",
  "tokio",
  "which 8.0.6",
 ]

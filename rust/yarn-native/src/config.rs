@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::ops::Deref;
+use std::time::Duration;
 
 use hadoop_native::config::Configuration as HadoopConfiguration;
 
@@ -15,6 +16,11 @@ const RM_CONNECT_RETRY_INTERVAL_MS: &str = "yarn.resourcemanager.connect.retry-i
 pub const CLIENT_FAILOVER_MAX_ATTEMPTS: &str = "yarn.client.failover-max-attempts";
 pub const CLIENT_FAILOVER_SLEEP_BASE_MS: &str = "yarn.client.failover-sleep-base-ms";
 pub const CLIENT_FAILOVER_SLEEP_MAX_MS: &str = "yarn.client.failover-sleep-max-ms";
+
+const POLL_INTERVAL_MS: &str = "yarn.client.application-client-protocol.poll-interval-ms";
+const LEGACY_POLL_INTERVAL_MS: &str = "yarn.client.app-submission.poll-interval";
+const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
+const POLL_TIMEOUT_MS: &str = "yarn.client.application-client-protocol.poll-timeout-ms";
 
 const DEFAULT_RM_ADDRESS: &str = "0.0.0.0:8032";
 const DEFAULT_RM_PORT: u16 = 8032;
@@ -133,6 +139,22 @@ impl Configuration {
         } else {
             max
         }
+    }
+
+    /// How often to poll the ResourceManager while waiting for an application to be submitted
+    /// or killed.
+    pub(crate) fn poll_interval(&self) -> Duration {
+        let legacy = self.get_u64(LEGACY_POLL_INTERVAL_MS, DEFAULT_POLL_INTERVAL_MS);
+        Duration::from_millis(self.get_u64(POLL_INTERVAL_MS, legacy))
+    }
+
+    /// How long to wait for an application to be submitted or killed. Negative or unset means
+    /// waiting forever, as in Hadoop.
+    pub(crate) fn poll_timeout(&self) -> Option<Duration> {
+        self.get(POLL_TIMEOUT_MS)
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|millis| *millis >= 0)
+            .map(|millis| Duration::from_millis(millis as u64))
     }
 
     pub(crate) fn rm_token_service(&self, addresses: &[String]) -> String {

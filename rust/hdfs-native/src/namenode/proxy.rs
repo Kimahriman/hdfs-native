@@ -162,6 +162,7 @@ impl ProxyConnection {
                                     token_service: &token_services.primary,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
+                                    token: None,
                                 },
                                 &token_services.aliases,
                                 self.alignment_context.clone(),

@@ -1,14 +1,41 @@
-//! Native Hadoop YARN client foundations.
+//! Native Apache Hadoop YARN client implementation in Rust.
 //!
-//! This crate starts with YARN configuration, ResourceManager RPC proxying,
-//! and generated protobuf types. Higher-level client operations can build on
-//! these pieces.
-
-pub mod config;
+//! [`YarnClient`] talks to the ResourceManager to submit, monitor and kill applications. It
+//! fails over between ResourceManagers in an HA cluster, and returns [`YarnError`] variants for
+//! the errors callers commonly recover from.
+//!
+//! # Usage
+//!
+//! Create a client to the ResourceManager in the default configs
+//! ```rust
+//! use yarn_native::YarnClientBuilder;
+//! let client = YarnClientBuilder::new().build().unwrap();
+//! ```
+//!
+//! Create a client for ResourceManager HA
+//! ```rust
+//! use yarn_native::YarnClientBuilder;
+//! let client = YarnClientBuilder::new()
+//!     .with_config(vec![
+//!         ("yarn.resourcemanager.ha.enabled", "true"),
+//!         ("yarn.resourcemanager.ha.rm-ids", "rm1,rm2"),
+//!         ("yarn.resourcemanager.hostname.rm1", "rm-1"),
+//!         ("yarn.resourcemanager.hostname.rm2", "rm-2"),
+//!     ])
+//!     .build()
+//!     .unwrap();
+//! ```
+pub mod client;
+pub(crate) mod config;
+pub(crate) mod error;
+pub mod ids;
 #[cfg(feature = "integration-test")]
 pub mod miniyarn;
-pub mod proto;
-pub mod proxy;
+pub(crate) mod proto;
+pub(crate) mod proxy;
+pub mod records;
+pub(crate) mod resourcemanager;
 
-pub use hadoop_native::HadoopError as YarnError;
-pub type Result<T> = std::result::Result<T, YarnError>;
+pub use client::{YarnClient, YarnClientBuilder};
+pub use error::{Result, YarnError};
+pub use hadoop_native::security::user::{Credentials, SerializedFormat, Token};

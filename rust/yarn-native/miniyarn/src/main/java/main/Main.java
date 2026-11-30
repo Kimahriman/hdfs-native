@@ -1,12 +1,39 @@
 package main;
 
+import java.io.File;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.apache.hadoop.ha.HAServiceProtocol.RequestSource;
+import org.apache.hadoop.ha.HAServiceProtocol.StateChangeRequestInfo;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
 import org.apache.hadoop.yarn.server.MiniYARNCluster;
 
+/**
+ * Runs a MiniYARNCluster for the Rust integration tests.
+ *
+ * <p>Flags:
+ * <ul>
+ *   <li>{@code recovery}: keep ResourceManager state on disk, so a restart keeps applications.
+ *   <li>{@code ha}: two ResourceManagers, rm0 (active) and rm1, sharing the recovery state.
+ * </ul>
+ *
+ * <p>Tests ask for a ResourceManager restart or failover by creating a trigger file in the work
+ * directory, then wait for the matching done file.
+ */
 public final class Main {
+    private static final String RESTART_TRIGGER = "restart-rm";
+    private static final String RESTART_DONE = "rm-restarted";
+    private static final String FAILOVER_TRIGGER = "failover-rm";
+    private static final String FAILOVER_DONE = "rm-failed-over";
+
     public static void main(String[] args) throws Exception {
         String workDir = System.getenv("YARN_NATIVE_TEST_DIR");
         if (workDir == null || workDir.isEmpty()) {
@@ -14,10 +41,57 @@ public final class Main {
         }
         System.setProperty("test.build.data", workDir);
 
+        Set<String> flags = new HashSet<>(Arrays.asList(args));
+        boolean ha = flags.contains("ha");
+        boolean recovery = ha || flags.contains("recovery");
+
         YarnConfiguration conf = new YarnConfiguration();
         conf.setBoolean(YarnConfiguration.YARN_MINICLUSTER_FIXED_PORTS, false);
 
-        MiniYARNCluster cluster = new MiniYARNCluster("yarn-native", 1, 1, 1, 1);
+        if (recovery) {
+            // Keep application state on disk so a restarted or newly active ResourceManager
+            // recovers it, and keep containers running across the change
+            File stateStore = new File(workDir, "rm-state-store").getAbsoluteFile();
+            conf.setBoolean(YarnConfiguration.RECOVERY_ENABLED, true);
+            conf.setBoolean(YarnConfiguration.RM_WORK_PRESERVING_RECOVERY_ENABLED, true);
+            conf.set(YarnConfiguration.RM_STORE,
+                "org.apache.hadoop.yarn.server.resourcemanager.recovery.FileSystemRMStateStore");
+            conf.set(YarnConfiguration.FS_RM_STATE_STORE_URI, stateStore.toURI().toString());
+            // Reconnect quickly once the ResourceManager is back, instead of after the default
+            // 30 second retry interval
+            conf.setLong(YarnConfiguration.RESOURCEMANAGER_CONNECT_RETRY_INTERVAL_MS, 500);
+            conf.setLong(YarnConfiguration.NM_RESOURCEMANAGER_CONNECT_RETRY_INTERVAL_MS, 500);
+            // By default the NodeManager calls the ResourceManager in-process, so it would keep
+            // talking to the stopped instance. Over RPC it reconnects, which needs fixed ports.
+            conf.setBoolean(YarnConfiguration.YARN_MINICLUSTER_USE_RPC, true);
+            conf.setBoolean(YarnConfiguration.YARN_MINICLUSTER_FIXED_PORTS, true);
+        }
+
+        String[] portKeys = {
+            YarnConfiguration.RM_ADDRESS,
+            YarnConfiguration.RM_SCHEDULER_ADDRESS,
+            YarnConfiguration.RM_RESOURCE_TRACKER_ADDRESS,
+            YarnConfiguration.RM_ADMIN_ADDRESS,
+            YarnConfiguration.RM_WEBAPP_ADDRESS,
+            YarnConfiguration.RM_WEBAPP_HTTPS_ADDRESS,
+        };
+        if (ha) {
+            // Without ZooKeeper there is no automatic failover, so the active ResourceManager is
+            // switched through the admin service
+            conf.setBoolean(YarnConfiguration.AUTO_FAILOVER_ENABLED, false);
+            conf.set(YarnConfiguration.RM_HA_IDS, "rm0,rm1");
+            for (int i = 0; i < 2; i++) {
+                for (String key : portKeys) {
+                    conf.set(key + ".rm" + i, "localhost:" + freePort());
+                }
+            }
+        } else if (recovery) {
+            for (String key : portKeys) {
+                conf.set(key, "localhost:" + freePort());
+            }
+        }
+
+        MiniYARNCluster cluster = new MiniYARNCluster("yarn-native", ha ? 2 : 1, 1, 1, 1);
         AtomicBoolean stopped = new AtomicBoolean(false);
         Runnable stopCluster = () -> {
             if (stopped.compareAndSet(false, true)) {
@@ -29,19 +103,93 @@ public final class Main {
         try {
             cluster.init(conf);
             cluster.start();
-
-            String address = cluster.getResourceManager(0).getConfig()
-                    .get(YarnConfiguration.RM_ADDRESS);
-            if (address == null || address.isEmpty()) {
-                throw new IllegalStateException("MiniYARNCluster did not publish the RM address");
+            if (ha && cluster.getActiveRMIndex() == -1) {
+                transitionToActive(cluster, 0);
+            }
+            if (!cluster.waitForNodeManagersToConnect(60_000)) {
+                throw new IllegalStateException(
+                    "NodeManager did not register with the ResourceManager");
             }
 
-            System.out.println("READY\t" + address);
+            List<String> addresses = new ArrayList<>();
+            if (ha) {
+                for (int i = 0; i < 2; i++) {
+                    addresses.add(conf.get(YarnConfiguration.RM_ADDRESS + ".rm" + i));
+                }
+            } else {
+                addresses.add(cluster.getResourceManager(0).getConfig()
+                    .get(YarnConfiguration.RM_ADDRESS));
+            }
+            for (String address : addresses) {
+                if (address == null || address.isEmpty()) {
+                    throw new IllegalStateException(
+                        "MiniYARNCluster did not publish the RM address");
+                }
+            }
+
+            if (recovery) {
+                Thread watcher = new Thread(
+                    () -> watchForTriggers(cluster, new File(workDir)), "miniyarn-triggers");
+                watcher.setDaemon(true);
+                watcher.start();
+            }
+
+            System.out.println("READY\t" + String.join(",", addresses));
             System.out.flush();
             // SIGTERM triggers the JVM shutdown hook above, which stops the cluster.
             new CountDownLatch(1).await();
         } finally {
             stopCluster.run();
+        }
+    }
+
+    private static void watchForTriggers(MiniYARNCluster cluster, File workDir) {
+        File restartTrigger = new File(workDir, RESTART_TRIGGER);
+        File failoverTrigger = new File(workDir, FAILOVER_TRIGGER);
+        while (true) {
+            try {
+                if (failoverTrigger.delete()) {
+                    int active = cluster.getActiveRMIndex();
+                    int standby = active == 0 ? 1 : 0;
+                    StateChangeRequestInfo request =
+                        new StateChangeRequestInfo(RequestSource.REQUEST_BY_USER_FORCED);
+                    cluster.getResourceManager(active).getRMContext().getRMAdminService()
+                        .transitionToStandby(request);
+                    transitionToActive(cluster, standby);
+                    if (!cluster.waitForNodeManagersToConnect(60_000)) {
+                        throw new IllegalStateException(
+                            "NodeManager did not register with the new active ResourceManager");
+                    }
+                    new File(workDir, FAILOVER_DONE).createNewFile();
+                }
+                if (restartTrigger.delete()) {
+                    int active = Math.max(cluster.getActiveRMIndex(), 0);
+                    cluster.restartResourceManager(active);
+                    if (cluster.getNumOfResourceManager() > 1 && cluster.getActiveRMIndex() == -1) {
+                        transitionToActive(cluster, active);
+                    }
+                    if (!cluster.waitForNodeManagersToConnect(60_000)) {
+                        throw new IllegalStateException("NodeManager did not re-register");
+                    }
+                    new File(workDir, RESTART_DONE).createNewFile();
+                }
+                Thread.sleep(100);
+            } catch (Exception e) {
+                e.printStackTrace(System.err);
+                return;
+            }
+        }
+    }
+
+    private static void transitionToActive(MiniYARNCluster cluster, int index) throws IOException {
+        cluster.getResourceManager(index).getRMContext().getRMAdminService().transitionToActive(
+            new StateChangeRequestInfo(RequestSource.REQUEST_BY_USER_FORCED));
+    }
+
+    private static int freePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            socket.setReuseAddress(true);
+            return socket.getLocalPort();
         }
     }
 }
