@@ -370,18 +370,34 @@ impl YarnClient {
         let start = Instant::now();
         let mut resubmit = false;
         loop {
-            match self.get_application_report(application_id).await {
-                Ok(report) => match report.state {
-                    ApplicationState::New
-                    | ApplicationState::NewSaving
-                    | ApplicationState::Submitted => (),
-                    ApplicationState::Failed | ApplicationState::Killed => {
+            let report = self
+                .protocol
+                .get_application_report(application_id.into())
+                .await
+                .and_then(|response| {
+                    response.application_report.ok_or_else(|| {
+                        YarnError::InternalError(format!(
+                            "getApplicationReport returned no report for {application_id}"
+                        ))
+                    })
+                });
+            match report {
+                Ok(report) => match submission_progress(
+                    report.yarn_application_state,
+                    report.diagnostics.as_deref(),
+                ) {
+                    SubmissionProgress::Waiting => (),
+                    SubmissionProgress::Submitted => return Ok(application_id),
+                    SubmissionProgress::Failed(reason) => {
                         return Err(YarnError::OperationFailed(format!(
-                            "Failed to submit {application_id} to YARN: {}",
-                            report.diagnostics
+                            "Failed to submit {application_id} to YARN: {reason}"
                         )));
                     }
-                    _ => return Ok(application_id),
+                    SubmissionProgress::NoState => {
+                        return Err(YarnError::OperationFailed(format!(
+                            "The ResourceManager reported no state for {application_id}"
+                        )));
+                    }
                 },
                 // A ResourceManager failover can lose an application that was not saved yet
                 Err(YarnError::ApplicationNotFound(_)) => resubmit = true,
@@ -669,6 +685,39 @@ impl YarnClient {
     }
 }
 
+/// Where a submitted application is, judged from the raw state the ResourceManager reports.
+#[derive(Debug, PartialEq, Eq)]
+enum SubmissionProgress {
+    Waiting,
+    Submitted,
+    Failed(String),
+    NoState,
+}
+
+/// Like Hadoop's `YarnClientImpl`, submission waits only while the application is new or being
+/// saved. A state this client doesn't know is not one of those, so it ends the wait instead of
+/// being read as `NEW` and waiting forever.
+fn submission_progress(state: Option<i32>, diagnostics: Option<&str>) -> SubmissionProgress {
+    let Some(state) = state else {
+        return SubmissionProgress::NoState;
+    };
+    match YarnApplicationStateProto::try_from(state) {
+        Ok(
+            YarnApplicationStateProto::New
+            | YarnApplicationStateProto::NewSaving
+            | YarnApplicationStateProto::Submitted,
+        ) => SubmissionProgress::Waiting,
+        Ok(YarnApplicationStateProto::Failed | YarnApplicationStateProto::Killed) => {
+            SubmissionProgress::Failed(diagnostics.unwrap_or_default().to_owned())
+        }
+        Ok(_) => SubmissionProgress::Submitted,
+        Err(_) => {
+            log::warn!("Treating unrecognized application state {state} as submitted");
+            SubmissionProgress::Submitted
+        }
+    }
+}
+
 fn token_proto(token: &Token) -> crate::proto::common::TokenProto {
     crate::proto::common::TokenProto {
         identifier: token.identifier().to_vec(),
@@ -753,5 +802,29 @@ mod test {
             .block_on(client.cancel_delegation_token(&other_cluster))
             .unwrap_err();
         assert!(matches!(error, YarnError::InvalidArgument(_)), "{error:?}");
+    }
+
+    #[test]
+    fn submission_waits_only_in_known_waiting_states() {
+        let state = |state: YarnApplicationStateProto| Some(state as i32);
+
+        assert_eq!(
+            submission_progress(state(YarnApplicationStateProto::NewSaving), None),
+            SubmissionProgress::Waiting
+        );
+        assert_eq!(
+            submission_progress(state(YarnApplicationStateProto::Accepted), None),
+            SubmissionProgress::Submitted
+        );
+        assert_eq!(
+            submission_progress(state(YarnApplicationStateProto::Killed), Some("killed")),
+            SubmissionProgress::Failed("killed".to_owned())
+        );
+        // A state from a newer ResourceManager ends the wait instead of reading as NEW
+        assert_eq!(
+            submission_progress(Some(1_000), None),
+            SubmissionProgress::Submitted
+        );
+        assert_eq!(submission_progress(None, None), SubmissionProgress::NoState);
     }
 }

@@ -532,6 +532,25 @@ impl<C: RpcAlignmentContext> Drop for RpcConnection<C> {
         if let Some(listener) = self.listener.take() {
             listener.abort();
         }
+        // Nothing reads responses any more, so fail the calls still waiting for one now rather
+        // than at their timeout. They may have been sent, so the failure is ambiguous.
+        let pending = match self.call_map.lock() {
+            Ok(mut map) => match &mut *map {
+                CallMap::Open(calls) => {
+                    let calls = std::mem::take(calls);
+                    *map = CallMap::Closed(None);
+                    calls
+                }
+                CallMap::Closed(_) => HashMap::new(),
+            },
+            Err(_) => HashMap::new(),
+        };
+        for (_, call) in pending {
+            let _ = call.send(Err(HadoopError::IOError(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "RPC connection closed",
+            ))));
+        }
     }
 }
 
@@ -1351,5 +1370,56 @@ mod tests {
             "{first:?}"
         );
         second.expect("the connection is still usable after a request's fatal response");
+    }
+
+    /// Dropping a connection fails the calls still waiting on it at once, instead of leaving them
+    /// to wait for their timeout.
+    #[test]
+    fn dropping_a_connection_fails_pending_calls() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let config = Configuration::new(None, None).unwrap();
+        let error = runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = listener.local_addr().unwrap().to_string();
+            // Reads everything and never answers
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut rest = Vec::new();
+                let _ = socket.read_to_end(&mut rest).await;
+            });
+
+            let options = RpcConnectionOptions {
+                protocol: "org.apache.hadoop.example.Protocol",
+                token_kind: "EXAMPLE_TOKEN",
+                token_service: "example",
+                effective_user: None,
+                auth: None,
+                token: None,
+                server_principal: None,
+            };
+            let connection =
+                RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
+                    .await
+                    .unwrap();
+            // Let the call register and send before the connection goes away
+            let call = tokio::spawn(connection.call("method", &[]));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(connection);
+            // Far shorter than the 120s default RPC timeout
+            tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("the pending call should fail when its connection is dropped")
+                .unwrap()
+                .err()
+                .unwrap()
+        });
+
+        assert!(
+            matches!(&error, crate::HadoopError::IOError(e) if e.kind() == ErrorKind::ConnectionAborted),
+            "{error:?}"
+        );
     }
 }
