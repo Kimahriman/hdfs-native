@@ -34,9 +34,9 @@ pub struct WriteOptions {
     pub block_size: Option<u64>,
     /// Replication factor. Default is retrieved from the server.
     pub replication: Option<u32>,
-    /// Unix file permission, defaults to 0o644, which is "rw-r--r--" as a Unix permission.
-    /// This is the raw octal value represented in base 10. The client umask
-    /// (`fs.permissions.umask-mode`, default `022`) is applied to it.
+    /// Unix file permission before the client umask (`fs.permissions.umask-mode`) is applied.
+    /// Defaults to 0o666, as in the Java client, so the default umask `022` gives 0o644
+    /// ("rw-r--r--"). This is the raw octal value represented in base 10.
     pub permission: u32,
     /// Whether to overwrite the file, defaults to false. If true and the
     /// file does not exist, it will result in an error.
@@ -51,7 +51,7 @@ impl Default for WriteOptions {
         Self {
             block_size: None,
             replication: None,
-            permission: 0o644,
+            permission: 0o666,
             overwrite: false,
             create_parent: true,
         }

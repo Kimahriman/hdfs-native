@@ -197,7 +197,7 @@ class BaseFileSystem(AbstractFileSystem):
         """
         self.client.mkdirs(
             self._strip_protocol(path),
-            kwargs.get("permission", 0o755),
+            kwargs.get("permission", 0o777),
             create_parents,
         )
 

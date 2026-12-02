@@ -338,7 +338,7 @@ class Client:
     def mkdirs(
         self,
         path: str,
-        permission: int = 0o0755,
+        permission: int = 0o777,
         create_parent: bool = False,
     ) -> None:
         """
@@ -840,7 +840,7 @@ class AsyncClient:
     async def mkdirs(
         self,
         path: str,
-        permission: int = 0o0755,
+        permission: int = 0o777,
         create_parent: bool = False,
     ) -> None:
         """

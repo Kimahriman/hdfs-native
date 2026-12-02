@@ -40,7 +40,7 @@ mod test {
 
     async fn test_umask() -> Result<()> {
         let client = ClientBuilder::new()
-            .with_config([("fs.permissions.umask-mode", "077")])
+            .with_config([("fs.permissions.umask-mode", "007")])
             .build()?;
         let permission =
             async |path: &str| Ok::<_, HdfsError>(client.get_file_info(path).await?.permission);
@@ -51,9 +51,9 @@ mod test {
             .await?
             .close()
             .await?;
-        assert_eq!(permission("/umask").await?, 0o700);
-        assert_eq!(permission("/umask/dir").await?, 0o700);
-        assert_eq!(permission("/umask/file").await?, 0o600);
+        assert_eq!(permission("/umask").await?, 0o770);
+        assert_eq!(permission("/umask/dir").await?, 0o770);
+        assert_eq!(permission("/umask/file").await?, 0o660);
 
         // With a default ACL on the parent, the NameNode uses the unmasked permission.
         client.mkdirs("/umask/acl", 0o755, false).await?;
