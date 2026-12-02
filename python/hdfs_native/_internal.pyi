@@ -164,7 +164,8 @@ class WriteOptions:
     Attributes:
         block_size: Requested block size in bytes, or ``None`` for the configured default.
         replication: Requested replication factor, or ``None`` for the configured default.
-        permission: Unix permission bits for the new file.
+        permission: Unix permission bits for the new file. The client umask
+            (``fs.permissions.umask-mode``) is applied to them.
         overwrite: Whether to replace an existing file.
         create_parent: Whether to create missing parent directories.
     """

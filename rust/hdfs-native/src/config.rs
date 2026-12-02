@@ -8,8 +8,9 @@ use hadoop_native::config::Configuration as HadoopConfiguration;
 use log::debug;
 use rand::rng;
 use rand::seq::SliceRandom;
+use regex::Regex;
 
-use crate::Result;
+use crate::{HdfsError, Result};
 
 pub(crate) const DEFAULT_FS: &str = "fs.defaultFS";
 
@@ -27,6 +28,9 @@ const DFS_CLIENT_USE_DATANODE_HOSTNAME: &str = "dfs.client.use.datanode.hostname
 const DFS_CLIENT_SOCKET_TIMEOUT: &str = "dfs.client.socket-timeout";
 const DEFAULT_SOCKET_TIMEOUT_MILLIS: u64 = 60_000;
 const VIEWFS_MOUNTTABLE_PREFIX: &str = "fs.viewfs.mounttable";
+const FS_PERMISSIONS_UMASK_MODE: &str = "fs.permissions.umask-mode";
+const DFS_UMASKMODE: &str = "dfs.umaskmode";
+const DEFAULT_UMASK: u32 = 0o022;
 
 #[cfg(feature = "kms")]
 pub(crate) const HADOOP_SECURITY_KEY_PROVIDER_PATH: &str = "hadoop.security.key.provider.path";
@@ -77,6 +81,21 @@ impl Configuration {
             0 => None,
             millis => Some(Duration::from_millis(millis)),
         }
+    }
+
+    /// The umask that `mkdirs` and `create` apply, read like Hadoop's `FsPermission.getUMask`.
+    pub(crate) fn umask(&self) -> Result<u32> {
+        let Some(value) = self
+            .get(FS_PERMISSIONS_UMASK_MODE)
+            .or_else(|| self.get(DFS_UMASKMODE))
+        else {
+            return Ok(DEFAULT_UMASK);
+        };
+        parse_umask(value).ok_or_else(|| {
+            HdfsError::InvalidArgument(format!(
+                "Unable to parse configuration {FS_PERMISSIONS_UMASK_MODE} with value {value} as octal or symbolic umask"
+            ))
+        })
     }
 
     pub(crate) fn failover_max_attempts(&self) -> u32 {
@@ -193,6 +212,50 @@ impl Configuration {
     }
 }
 
+/// Parses a umask like Hadoop's `UmaskParser`: three octal digits such as `022`, or a
+/// symbolic mode that lists the bits to keep, such as `u=rwx,g=rx,o=` for `027`.
+fn parse_umask(value: &str) -> Option<u32> {
+    // Hadoop matches only ASCII whitespace.
+    let clause = Regex::new(r"(?-u)^\s*([ugoa]*)([+=-]+)([rwx]*)([,\s]*)\s*").unwrap();
+    if !clause.is_match(value) {
+        let octal = Regex::new(r"(?-u)^\s*\+?0*([0-7]{3})\s*$").unwrap();
+        return u32::from_str_radix(&octal.captures(value)?[1], 8).ok();
+    }
+
+    // Hadoop keeps no bits for a class that no clause names.
+    let mut keep = [0u32; 3];
+    let mut rest = value;
+    loop {
+        let clause = clause.captures(rest)?;
+        let who = &clause[1];
+        let bits = if clause[2].ends_with('-') {
+            0
+        } else {
+            clause[3].chars().fold(0, |bits, c| {
+                bits | match c {
+                    'r' => 4,
+                    'w' => 2,
+                    _ => 1,
+                }
+            })
+        };
+        let all = !who.contains(['u', 'g', 'o']);
+        for (class, keep) in ['u', 'g', 'o'].into_iter().zip(&mut keep) {
+            if all || who.contains(class) {
+                *keep = bits;
+            }
+        }
+        rest = &rest[clause[0].len()..];
+        if rest.is_empty() {
+            break;
+        }
+        if !clause[4].contains(',') {
+            return None;
+        }
+    }
+    Some(!(keep[0] << 6 | keep[1] << 3 | keep[2]) & 0o777)
+}
+
 impl Deref for Configuration {
     type Target = HadoopConfiguration;
 
@@ -206,8 +269,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Configuration, DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_BEST_EFFORT_KEY,
-        VIEWFS_MOUNTTABLE_PREFIX,
+        Configuration, DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_BEST_EFFORT_KEY, DFS_UMASKMODE,
+        FS_PERMISSIONS_UMASK_MODE, VIEWFS_MOUNTTABLE_PREFIX,
     };
 
     #[test]
@@ -239,5 +302,50 @@ mod tests {
                 .get_replace_datanode_on_failure_policy()
                 .is_best_effort()
         );
+    }
+
+    #[test]
+    fn reads_umask_like_hadoop() {
+        let empty_conf_dir = tempfile::tempdir().unwrap();
+        let umask = |key: &str, value: &str| {
+            Configuration::new(
+                Some(empty_conf_dir.path().to_str().unwrap().to_owned()),
+                Some(HashMap::from([(key.to_owned(), value.to_owned())])),
+            )
+            .unwrap()
+            .umask()
+            .ok()
+        };
+
+        // Expected values come from Hadoop 3.4.2 `FsPermission.getUMask`.
+        for (value, expected) in [
+            ("022", Some(0o022)),
+            (" 0027 ", Some(0o027)),
+            ("000", Some(0o000)),
+            ("u=rwx,g=rx,o=", Some(0o027)),
+            ("u=rwx,g=rwx,o=", Some(0o007)),
+            ("a=rx", Some(0o222)),
+            ("u=rwx", Some(0o077)),
+            ("go-rwx", Some(0o777)),
+            ("u+rwx,g+rx", Some(0o027)),
+            ("ua=rwx", Some(0o077)),
+            ("u=rwx,u-w", Some(0o777)),
+            ("u=rwx,", Some(0o077)),
+            ("22", None),
+            ("1022", None),
+            ("+022", None),
+            ("u=rwx o=", None),
+            ("abc", None),
+            ("", None),
+            ("\u{a0}022", None),
+        ] {
+            assert_eq!(
+                umask(FS_PERMISSIONS_UMASK_MODE, value),
+                expected,
+                "{value:?}"
+            );
+        }
+        assert_eq!(umask(DFS_UMASKMODE, "077"), Some(0o077));
+        assert_eq!(umask("unrelated", "077"), Some(0o022));
     }
 }

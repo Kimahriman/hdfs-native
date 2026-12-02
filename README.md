@@ -122,6 +122,7 @@ The bare `kms` feature supports plaintext `http://` KMS endpoints only; use a TL
 The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xml` in the directories `$HADOOP_CONF_DIR` or if that doesn't exist, `$HADOOP_HOME/etc/hadoop`. Passing configs in run time is supported as well via `client::ClientBuilder`. Currently the supported configs that are used are:
 
 - `fs.defaultFS` - Client::default() support
+- `fs.permissions.umask-mode` - Umask that `mkdirs` and `create` apply to new directories and files, in octal or symbolic form. Defaults to `022`. The deprecated `dfs.umaskmode` is used when it is not set
 - `hadoop.security.authentication` - Enables Kerberos
 - `dfs.ha.namenodes` - name service support
 - `dfs.namenode.rpc-address.*` - name service support
