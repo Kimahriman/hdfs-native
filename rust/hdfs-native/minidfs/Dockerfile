@@ -16,9 +16,6 @@ FROM eclipse-temurin:17-jre
 WORKDIR /minidfs
 COPY --from=build /build/lib lib
 COPY --from=build /build/target/classes classes
-ENV HADOOP_KEYSTORE_PASSWORD=kmspassword
 # core-site.xml is written once the cluster is ready.
 HEALTHCHECK --interval=2s --retries=150 CMD grep -q '</configuration>' target/test/core-site.xml
-# docker stop sends SIGTERM, which shuts the cluster down. Remove the config from a
-# previous run so the healthcheck waits for this one.
-ENTRYPOINT ["sh", "-c", "rm -f target/test/core-site.xml && exec java -cp 'classes:lib/*' main.Main \"$@\"", "minidfs"]
+ENTRYPOINT ["java", "-cp", "classes:lib/*", "main.Main"]
