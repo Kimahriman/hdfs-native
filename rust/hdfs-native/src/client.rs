@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::acl::{AclEntry, AclStatus, FsAction};
 use crate::config::{self, Configuration};
+use crate::datanode::connection::DatanodeConnectionCache;
 use crate::ec::resolve_ec_policy;
 use crate::encryption::codec::FileCryptoCodec;
 #[cfg(feature = "kms")]
@@ -432,9 +433,15 @@ impl RuntimeHolder {
 }
 
 /// A client to a speicific NameNode, NameService, or Viewfs mount table
+///
+/// A client keeps the DataNode connections its reads open for a few seconds and reuses them for
+/// later reads. Clones of a client share these connections. Separately built clients never share
+/// them, even with the same settings, so reuse one client, or clones of it, instead of building one
+/// per operation.
 #[derive(Clone, Debug)]
 pub struct Client {
     mount_table: Arc<MountTable>,
+    datanode_connections: Arc<DatanodeConnectionCache>,
     config: Arc<Configuration>,
     umask: u32,
     // Store the runtime used for spawning all internal tasks. If we are not created
@@ -550,6 +557,7 @@ impl Client {
 
         Ok(Self {
             mount_table: Arc::new(mount_table),
+            datanode_connections: Arc::default(),
             config,
             umask,
             rt_holder,
@@ -793,6 +801,7 @@ impl Client {
 
             Ok(FileReader::new(
                 Arc::clone(&link.protocol),
+                Arc::clone(&self.datanode_connections),
                 locations,
                 ec_schema,
                 Arc::clone(&self.config),
@@ -1693,6 +1702,7 @@ impl From<ContentSummaryProto> for ContentSummary {
 #[cfg(test)]
 mod test {
     use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
 
     use tokio::runtime::Runtime;
     use url::Url;
@@ -1700,10 +1710,15 @@ mod test {
     use crate::{
         client::ClientBuilder,
         config::Configuration,
-        namenode::{protocol::NamenodeProtocol, proxy::NameServiceProxy},
+        datanode::fake_datanode::{block_packets, counting_datanode, fake_namenode},
+        namenode::{
+            protocol::{LeaseTracker, NamenodeProtocol},
+            proxy::NameServiceProxy,
+        },
+        proto::hdfs,
     };
 
-    use super::{MountLink, MountTable};
+    use super::{Client, MountLink, MountTable};
 
     static RT: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
@@ -2059,5 +2074,98 @@ mod test {
                 .build()
                 .is_ok()
         )
+    }
+
+    const MISSING_CONF_DIR: &str = "/tmp/hdfs-native-missing-conf";
+
+    /// Block locations for a 12 byte file with one block on `datanode`.
+    fn one_block_file(datanode: hdfs::DatanodeIdProto) -> hdfs::LocatedBlocksProto {
+        hdfs::LocatedBlocksProto {
+            file_length: 12,
+            blocks: vec![hdfs::LocatedBlockProto {
+                b: hdfs::ExtendedBlockProto {
+                    num_bytes: Some(12),
+                    ..Default::default()
+                },
+                locs: vec![hdfs::DatanodeInfoProto {
+                    id: datanode,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    async fn read_all(client: &Client, path: &str) -> Vec<u8> {
+        let reader = client.read(path).await.unwrap();
+        reader
+            .read_range(0, reader.file_length())
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn clients_do_not_share_datanode_connections() {
+        let (datanode, connections) = counting_datanode(block_packets(), Duration::ZERO).await;
+        let (url, _) = fake_namenode(one_block_file(datanode)).await;
+        let client = |user: &str| {
+            ClientBuilder::new()
+                .with_url(&url)
+                .with_config_dir(MISSING_CONF_DIR)
+                .with_user(user)
+                .build()
+                .unwrap()
+        };
+        let alice = client("alice");
+        let bob = client("bob");
+
+        assert_eq!(read_all(&alice, "/file").await, b"abcdefghijkl");
+        read_all(&alice, "/file").await;
+        assert_eq!(connections.accepted(), 1);
+
+        // Bob does not get Alice's idle connection, and a clone of Bob reuses his.
+        read_all(&bob, "/file").await;
+        read_all(&bob.clone(), "/file").await;
+        assert_eq!(connections.accepted(), 2);
+
+        // Writing starts lease renewal, which keeps the NameNode protocol alive. Dropping the
+        // client must still close its idle DataNode connections.
+        alice.mount_table.fallback.protocol.add_file_lease(1, None);
+        drop(alice);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connections.open() > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped client kept its DataNode connection open");
+    }
+
+    #[tokio::test]
+    async fn viewfs_mount_links_share_datanode_connections() {
+        let (datanode, connections) = counting_datanode(block_packets(), Duration::ZERO).await;
+        let (url, _) = fake_namenode(one_block_file(datanode)).await;
+        let client = ClientBuilder::new()
+            .with_url("viewfs://cluster")
+            .with_config_dir(MISSING_CONF_DIR)
+            .with_config([
+                (
+                    "fs.viewfs.mounttable.cluster.link./a".to_string(),
+                    format!("{url}/a"),
+                ),
+                (
+                    "fs.viewfs.mounttable.cluster.linkFallback".to_string(),
+                    format!("{url}/"),
+                ),
+            ])
+            .build()
+            .unwrap();
+
+        read_all(&client, "/a/file").await;
+        read_all(&client, "/b/file").await;
+
+        assert_eq!(connections.accepted(), 1);
     }
 }

@@ -23,7 +23,6 @@ g2p = "1"
 hadoop-native = { version = "0.1.0", path = "../hadoop-native" }
 log = { workspace = true }
 num-traits = "0.2"
-once_cell = "1"
 prost = "0.14"
 rand = "0.10"
 regex = "1"

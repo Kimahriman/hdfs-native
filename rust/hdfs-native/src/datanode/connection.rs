@@ -1,11 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::default::Default;
+use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crc::{CRC_32_ISO_HDLC, Crc, Table};
-use once_cell::sync::Lazy;
 use prost::Message;
 use socket2::SockRef;
 use std::io::{ErrorKind, IoSlice};
@@ -26,9 +26,6 @@ const MAX_PACKET_HEADER_SIZE: usize = 33;
 const DATANODE_CACHE_EXPIRY: Duration = Duration::from_secs(3);
 
 const CRC32: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_ISO_HDLC);
-
-pub(crate) static DATANODE_CACHE: Lazy<DatanodeConnectionCache> =
-    Lazy::new(DatanodeConnectionCache::new);
 
 fn datanode_url(datanode_id: &DatanodeIdProto, config: &Configuration) -> String {
     let host = if config.use_datanode_hostname() {
@@ -470,35 +467,44 @@ impl DatanodeWriter {
 
 type DatanodeConnectionCacheEntry = VecDeque<(Instant, DatanodeConnection)>;
 
+/// Idle DataNode read connections, keyed by DataNode address, kept for reuse by later reads.
+///
+/// A connection keeps the data transfer session it was negotiated with, including SASL and the
+/// data encryption key. Each [`Client`](crate::Client) therefore owns its own cache, which its
+/// clones and mount links share, so clients never reuse each other's connections.
+#[derive(Default)]
 pub(crate) struct DatanodeConnectionCache {
     cache: Mutex<HashMap<String, DatanodeConnectionCacheEntry>>,
 }
 
-impl DatanodeConnectionCache {
-    fn new() -> Self {
-        Self {
-            cache: Mutex::new(HashMap::new()),
-        }
+impl fmt::Debug for DatanodeConnectionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatanodeConnectionCache")
+            .finish_non_exhaustive()
     }
+}
 
+impl DatanodeConnectionCache {
     pub(crate) fn get(
         &self,
         datanode_id: &hdfs::DatanodeIdProto,
         config: &Configuration,
     ) -> Option<DatanodeConnection> {
-        // Keep things simple and just expire cache entries when checking the cache. We could
-        // move this to its own task but that will add a little more complexity.
-        self.remove_expired();
-
         let url = datanode_url(datanode_id, config);
         let mut cache = self.cache.lock().unwrap();
 
+        // Keep things simple and just expire cache entries when checking the cache. We could
+        // move this to its own task but that will add a little more complexity.
+        let now = Instant::now();
+        cache.retain(|_, conns| {
+            conns.retain(|(expire_at, _)| *expire_at > now);
+            !conns.is_empty()
+        });
+
         cache
             .get_mut(&url)
-            .iter_mut()
-            .flat_map(|conns| conns.pop_front())
+            .and_then(|conns| conns.pop_front())
             .map(|(_, conn)| conn)
-            .next()
     }
 
     pub(crate) fn release(&self, conn: DatanodeConnection) {
@@ -508,14 +514,6 @@ impl DatanodeConnectionCache {
             .entry(conn.url.clone())
             .or_default()
             .push_back((expire_at, conn));
-    }
-
-    fn remove_expired(&self) {
-        let mut cache = self.cache.lock().unwrap();
-        let now = Instant::now();
-        for values in cache.values_mut() {
-            values.retain(|(expire_at, _)| expire_at > &now)
-        }
     }
 }
 
