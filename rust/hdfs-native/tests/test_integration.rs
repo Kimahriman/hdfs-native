@@ -35,6 +35,45 @@ mod test {
         );
         test_basic_hdfs_suite(&client).await.unwrap();
         assert_security_enabled_client_fallback().await;
+        test_umask().await.unwrap();
+    }
+
+    async fn test_umask() -> Result<()> {
+        let client = ClientBuilder::new()
+            .with_config([("fs.permissions.umask-mode", "007")])
+            .build()?;
+        let permission =
+            async |path: &str| Ok::<_, HdfsError>(client.get_file_info(path).await?.permission);
+
+        client.mkdirs("/umask/dir", 0o777, true).await?;
+        client
+            .create("/umask/file", WriteOptions::default())
+            .await?
+            .close()
+            .await?;
+        assert_eq!(permission("/umask").await?, 0o770);
+        assert_eq!(permission("/umask/dir").await?, 0o770);
+        assert_eq!(permission("/umask/file").await?, 0o660);
+
+        // With a default ACL on the parent, the NameNode uses the unmasked permission.
+        client.mkdirs("/umask/acl", 0o755, false).await?;
+        client.set_permission("/umask/acl", 0o755).await?;
+        client
+            .modify_acl_entries(
+                "/umask/acl",
+                vec![AclEntry::new(
+                    "user",
+                    "default",
+                    "r--",
+                    Some("testuser".to_string()),
+                )],
+            )
+            .await?;
+        client.mkdirs("/umask/acl/dir", 0o777, false).await?;
+        assert_eq!(permission("/umask/acl/dir").await?, 0o755);
+
+        client.delete("/umask", true).await?;
+        Ok(())
     }
 
     async fn assert_security_enabled_client_fallback() {

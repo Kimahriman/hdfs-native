@@ -34,8 +34,9 @@ pub struct WriteOptions {
     pub block_size: Option<u64>,
     /// Replication factor. Default is retrieved from the server.
     pub replication: Option<u32>,
-    /// Unix file permission, defaults to 0o644, which is "rw-r--r--" as a Unix permission.
-    /// This is the raw octal value represented in base 10.
+    /// Unix file permission before the client umask (`fs.permissions.umask-mode`) is applied.
+    /// Defaults to 0o666, as in the Java client, so the default umask `022` gives 0o644
+    /// ("rw-r--r--"). This is the raw octal value represented in base 10.
     pub permission: u32,
     /// Whether to overwrite the file, defaults to false. If true and the
     /// file does not exist, it will result in an error.
@@ -50,7 +51,7 @@ impl Default for WriteOptions {
         Self {
             block_size: None,
             replication: None,
-            permission: 0o644,
+            permission: 0o666,
             overwrite: false,
             create_parent: true,
         }
@@ -435,6 +436,7 @@ impl RuntimeHolder {
 pub struct Client {
     mount_table: Arc<MountTable>,
     config: Arc<Configuration>,
+    umask: u32,
     // Store the runtime used for spawning all internal tasks. If we are not created
     // inside a tokio runtime, we will create our own to use.
     rt_holder: RuntimeHolder,
@@ -482,6 +484,7 @@ impl Client {
             url.clone()
         };
 
+        let umask = config.umask()?;
         let config = Arc::new(config);
 
         let rt_holder = RuntimeHolder::new(rt);
@@ -548,6 +551,7 @@ impl Client {
         Ok(Self {
             mount_table: Arc::new(mount_table),
             config,
+            umask,
             rt_holder,
             #[cfg(feature = "kms")]
             kms_client,
@@ -883,6 +887,7 @@ impl Client {
             .create(
                 &resolved_path,
                 write_options.permission,
+                self.umask,
                 write_options.overwrite,
                 write_options.create_parent,
                 write_options.replication,
@@ -994,14 +999,15 @@ impl Client {
     /// Create a new directory at `path` with the given `permission`.
     ///
     /// `permission` is the raw octal value representing the Unix style permission. For example, to
-    /// set 755 (`rwxr-x-rx`) permissions, use 0o755.
+    /// set 755 (`rwxr-xr-x`) permissions, use 0o755. The client umask
+    /// (`fs.permissions.umask-mode`, default `022`) is applied to it, as in the Java client.
     ///
     /// If `create_parent` is true, any missing parent directories will be created as well,
     /// otherwise an error will be returned if the parent directory doesn't already exist.
     pub async fn mkdirs(&self, path: &str, permission: u32, create_parent: bool) -> Result<()> {
         let (link, resolved_path) = self.mount_table.resolve(path);
         link.protocol
-            .mkdirs(&resolved_path, permission, create_parent)
+            .mkdirs(&resolved_path, permission, self.umask, create_parent)
             .await
             .map(|_| ())
     }

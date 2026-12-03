@@ -28,6 +28,13 @@ fn delegation_token_proto(token: &Token) -> common::TokenProto {
     }
 }
 
+/// Masks `permission` like Hadoop's `FsPermission.applyUMask`, which also clears the sticky bit.
+fn apply_umask(permission: u32, umask: u32) -> hdfs::FsPermissionProto {
+    hdfs::FsPermissionProto {
+        perm: permission & 0o777 & !umask,
+    }
+}
+
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct LeasedFile {
     file_id: u64,
@@ -232,16 +239,17 @@ impl NamenodeProtocol {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create(
         &self,
         src: &str,
         permission: u32,
+        umask: u32,
         overwrite: bool,
         create_parent: bool,
         replication: Option<u32>,
         block_size: Option<u64>,
     ) -> Result<hdfs::CreateResponseProto> {
-        let masked = hdfs::FsPermissionProto { perm: permission };
         let mut create_flag = hdfs::CreateFlagProto::Create as u32;
         if overwrite {
             create_flag |= hdfs::CreateFlagProto::Overwrite as u32;
@@ -253,7 +261,8 @@ impl NamenodeProtocol {
 
         let message = hdfs::CreateRequestProto {
             src: src.to_string(),
-            masked,
+            masked: apply_umask(permission, umask),
+            unmasked: Some(hdfs::FsPermissionProto { perm: permission }),
             client_name: self.client_name.clone(),
             create_parent,
             replication,
@@ -373,15 +382,14 @@ impl NamenodeProtocol {
         &self,
         src: &str,
         permission: u32,
+        umask: u32,
         create_parent: bool,
     ) -> Result<hdfs::MkdirsResponseProto> {
-        let masked = hdfs::FsPermissionProto { perm: permission };
-
         let message = hdfs::MkdirsRequestProto {
             src: src.to_string(),
-            masked,
+            masked: apply_umask(permission, umask),
             create_parent,
-            ..Default::default()
+            unmasked: Some(hdfs::FsPermissionProto { perm: permission }),
         };
         self.call("mkdirs", message, true).await
     }

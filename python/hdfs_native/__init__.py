@@ -338,7 +338,7 @@ class Client:
     def mkdirs(
         self,
         path: str,
-        permission: int = 0o0755,
+        permission: int = 0o777,
         create_parent: bool = False,
     ) -> None:
         """
@@ -348,7 +348,8 @@ class Client:
 
         Args:
             path: HDFS directory path to create.
-            permission: Unix permission bits to apply to the directory.
+            permission: Unix permission bits for the directory. The client umask
+                (``fs.permissions.umask-mode``) is applied to them.
             create_parent: Whether to create missing parent directories.
         """
         return self.inner.mkdirs(path, permission, create_parent)
@@ -839,7 +840,7 @@ class AsyncClient:
     async def mkdirs(
         self,
         path: str,
-        permission: int = 0o0755,
+        permission: int = 0o777,
         create_parent: bool = False,
     ) -> None:
         """
@@ -849,7 +850,8 @@ class AsyncClient:
 
         Args:
             path: HDFS directory path to create.
-            permission: Unix permission bits to apply to the directory.
+            permission: Unix permission bits for the directory. The client umask
+                (``fs.permissions.umask-mode``) is applied to them.
             create_parent: Whether to create missing parent directories.
         """
         return await self.inner.mkdirs(path, permission, create_parent)
