@@ -420,6 +420,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
                 .listener
                 .as_ref()
                 .is_some_and(|handle| !handle.is_finished())
+            && matches!(*self.call_map.lock().unwrap(), CallMap::Open(_))
     }
 
     async fn write_messages(&self, messages: &[&[u8]]) -> Result<()> {
@@ -643,35 +644,15 @@ impl<C: RpcAlignmentContext> RpcListener<C> {
                 format!("unknown RPC status {}", rpc_response.status),
             ))
         })?;
-        let call_id = rpc_response.call_id as i32;
-
         if status == RpcStatusProto::Fatal {
-            warn!(
-                "RPC fatal error: {}: {}",
-                rpc_response.exception_class_name(),
-                rpc_response.error_msg()
-            );
-            let error = HadoopError::FatalRPCError(
+            // Leave all calls pending so shutdown can send them the same server exception.
+            return Err(HadoopError::FatalRPCError(
                 rpc_response.exception_class_name().to_string(),
                 rpc_response.error_msg().to_string(),
-            );
-            // A fatal response for a request belongs to that request, which the server has
-            // answered. Other calls on the connection are unaffected, so only this call fails.
-            if call_id >= 0 {
-                let request = match &mut *self.call_map.lock().unwrap() {
-                    CallMap::Open(calls) => calls.remove(&call_id),
-                    CallMap::Closed(_) => None,
-                };
-                if let Some(request) = request {
-                    let _ = request.send(Err(error));
-                    return Ok(());
-                }
-            }
-            // Connection-level responses, such as an authorization failure of the connection
-            // context on call ID -3, close the connection and fail every pending call
-            return Err(error);
+            ));
         }
 
+        let call_id = rpc_response.call_id as i32;
         let call = match &mut *self.call_map.lock().unwrap() {
             CallMap::Open(calls) => calls.remove(&call_id),
             CallMap::Closed(_) => None,
@@ -1286,10 +1267,8 @@ mod tests {
         }
     }
 
-    /// A fatal response for one request fails only that request. The server answered it, so the
-    /// connection stays usable, and later calls on it succeed.
     #[test]
-    fn request_fatal_response_leaves_the_connection_usable() {
+    fn request_fatal_response_closes_the_connection() {
         use prost::Message;
 
         use crate::proto::common::{
@@ -1302,14 +1281,14 @@ mod tests {
             .build()
             .unwrap();
         let config = Configuration::new(None, None).unwrap();
-        let (first, second) = runtime.block_on(async {
+        let (first, second, later) = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();
             tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut header = [0u8; 7];
                 socket.read_exact(&mut header).await.unwrap();
-                // The connection context, then each call, answered as it arrives
+
                 async fn read_message(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
                     let mut length = [0u8; 4];
                     socket.read_exact(&mut length).await.unwrap();
@@ -1317,31 +1296,29 @@ mod tests {
                     socket.read_exact(&mut message).await.unwrap();
                     message
                 }
+
+                // Read the connection context and both calls before responding to the first.
                 let _ = read_message(&mut socket).await;
-                let respond = |call: Vec<u8>, status: RpcStatusProto| {
-                    let request =
-                        RpcRequestHeaderProto::decode_length_delimited(&call[..]).unwrap();
-                    let response = RpcResponseHeaderProto {
-                        call_id: request.call_id as u32,
-                        status: status as i32,
-                        exception_class_name: Some(
-                            "org.apache.hadoop.ipc.RetriableException".to_string(),
-                        ),
-                        error_msg: Some("try again".to_string()),
-                        ..Default::default()
-                    }
-                    .encode_length_delimited_to_vec();
-                    (response, status)
-                };
-                for status in [RpcStatusProto::Fatal, RpcStatusProto::Success] {
-                    let call = read_message(&mut socket).await;
-                    let (response, _) = respond(call, status);
-                    socket
-                        .write_all(&(response.len() as u32).to_be_bytes())
-                        .await
-                        .unwrap();
-                    socket.write_all(&response).await.unwrap();
+                let call = read_message(&mut socket).await;
+                let _ = read_message(&mut socket).await;
+                let request = RpcRequestHeaderProto::decode_length_delimited(&call[..]).unwrap();
+                let response = RpcResponseHeaderProto {
+                    call_id: request.call_id as u32,
+                    status: RpcStatusProto::Fatal as i32,
+                    exception_class_name: Some(
+                        "org.apache.hadoop.ipc.RetriableException".to_string(),
+                    ),
+                    error_msg: Some("try again".to_string()),
+                    ..Default::default()
                 }
+                .encode_length_delimited_to_vec();
+                socket
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                socket.write_all(&response).await.unwrap();
+
+                // Keep the socket open so only the fatal response triggers shutdown.
                 let mut rest = Vec::new();
                 let _ = socket.read_to_end(&mut rest).await;
             });
@@ -1359,17 +1336,25 @@ mod tests {
                 RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
                     .await
                     .unwrap();
-            let first = connection.call("method", &[]).await.err().unwrap();
-            let second = connection.call("method", &[]).await;
-            (first, second)
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let second = tokio::spawn(connection.call("second", &[]));
+                let first = connection.call("first", &[]).await;
+                assert!(!connection.is_alive());
+                let second = second.await.unwrap();
+                let later = connection.call("later", &[]).await;
+                (first, second, later)
+            })
+            .await
+            .expect("all calls should fail promptly after the fatal response")
         });
 
-        assert!(
-            matches!(&first, crate::HadoopError::FatalRPCError(class, _)
-                if class == "org.apache.hadoop.ipc.RetriableException"),
-            "{first:?}"
-        );
-        second.expect("the connection is still usable after a request's fatal response");
+        for result in [first, second, later] {
+            assert!(
+                matches!(&result, Err(crate::HadoopError::FatalRPCError(class, message))
+                    if class == "org.apache.hadoop.ipc.RetriableException" && message == "try again"),
+                "{result:?}"
+            );
+        }
     }
 
     /// Dropping a connection fails the calls still waiting on it at once, instead of leaving them
