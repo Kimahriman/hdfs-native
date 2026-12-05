@@ -441,8 +441,6 @@ pub struct DigestSaslSession {
     state: DigestState,
     /// The protections the client accepts
     protections: Vec<RpcProtection>,
-    /// The protection negotiated once the QOP is chosen
-    negotiated: Option<RpcProtection>,
 }
 
 impl DigestSaslSession {
@@ -458,7 +456,6 @@ impl DigestSaslSession {
                 RpcProtection::Integrity,
                 RpcProtection::Privacy,
             ],
-            negotiated: None,
         }
     }
 
@@ -481,7 +478,6 @@ impl DigestSaslSession {
                 RpcProtection::Integrity,
                 RpcProtection::Privacy,
             ],
-            negotiated: None,
         }
     }
 
@@ -575,11 +571,6 @@ impl DigestSaslSession {
 }
 
 impl RpcSaslSession for DigestSaslSession {
-    fn protection(&self) -> RpcProtection {
-        // Before the QOP is chosen nothing is protected
-        self.negotiated.unwrap_or(RpcProtection::Authentication)
-    }
-
     fn is_complete(&self) -> bool {
         matches!(self.state, DigestState::Completed(_))
     }
@@ -597,7 +588,6 @@ impl SaslSession for DigestSaslSession {
                     .try_into()?;
 
                 let qop = choose_qop(challenge.qop, &self.protections)?;
-                self.negotiated = Some(RpcProtection::from(qop));
                 let cipher = match (qop, &challenge.cipher) {
                     (Qop::AuthConf, Some(cipher)) => Some(choose_cipher(cipher)?),
                     (Qop::AuthConf, None) => {
@@ -739,7 +729,6 @@ mod test {
                 RpcProtection::Integrity,
                 RpcProtection::Privacy,
             ],
-            negotiated: None,
             ..DigestSaslSession::new(
                 "hdfs".to_string(),
                 "0".to_string(),

@@ -59,7 +59,6 @@ pub trait SaslSession: Send + Sync {
 
 /// State required by the RPC negotiation for its built-in mechanisms.
 pub(super) trait RpcSaslSession: SaslSession {
-    fn protection(&self) -> RpcProtection;
     fn is_complete(&self) -> bool;
 }
 
@@ -231,16 +230,6 @@ pub(crate) async fn negotiate_sasl_session(
 
     if session.is_none() && !simple_allowed {
         return Err(simple_refused());
-    }
-
-    // The mechanism must give at least the protection the client is configured to accept
-    if let Some(session) = session.as_ref() {
-        let negotiated = session.protection();
-        if !protections.contains(&negotiated) {
-            return Err(HdfsError::SASLError(format!(
-                "The server protects RPCs with {negotiated:?}, which hadoop.rpc.protection does not allow"
-            )));
-        }
     }
 
     let user_info = if let Some(session) = session.as_ref() {

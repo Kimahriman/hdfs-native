@@ -880,14 +880,6 @@ impl SpnegoSession {
 }
 
 impl RpcSaslSession for GssapiSession {
-    fn protection(&self) -> RpcProtection {
-        match &self.state {
-            GssapiState::Completed((_, Some((_, true)))) => RpcProtection::Privacy,
-            GssapiState::Completed((_, Some((_, false)))) => RpcProtection::Integrity,
-            _ => RpcProtection::Authentication,
-        }
-    }
-
     fn is_complete(&self) -> bool {
         matches!(self.state, GssapiState::Completed(_))
     }
