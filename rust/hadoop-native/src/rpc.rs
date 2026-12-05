@@ -123,10 +123,13 @@ pub struct RpcConnectionOptions<'a> {
     pub auth: Option<Arc<crate::security::ClientAuth>>,
 }
 
-/// Additional authentication settings for a connection.
-#[derive(Default)]
-#[non_exhaustive]
-pub struct RpcConnectionSecurity<'a> {
+/// Connection settings with explicit control over token lookup and the Kerberos server identity.
+pub struct RpcConnectionSettings<'a> {
+    pub protocol: &'a str,
+    pub token_kind: &'a str,
+    pub token_service: &'a str,
+    pub effective_user: Option<String>,
+    pub auth: Option<Arc<crate::security::ClientAuth>>,
     /// Alternate token service names, tried in order after the primary name.
     pub token_service_aliases: &'a [String],
     /// A token to authenticate with, taking precedence over tokens of `token_kind` in
@@ -135,6 +138,21 @@ pub struct RpcConnectionSecurity<'a> {
     pub token: Option<Token>,
     /// The Kerberos identity the server must prove it holds. Required for Kerberos authentication.
     pub server_principal: Option<KerberosServerPrincipal>,
+}
+
+impl<'a> From<RpcConnectionOptions<'a>> for RpcConnectionSettings<'a> {
+    fn from(options: RpcConnectionOptions<'a>) -> Self {
+        Self {
+            protocol: options.protocol,
+            token_kind: options.token_kind,
+            token_service: options.token_service,
+            effective_user: options.effective_user,
+            auth: options.auth,
+            token_service_aliases: &[],
+            token: None,
+            server_principal: None,
+        }
+    }
 }
 
 /// A failed RPC, including whether the server exception concerns a different call.
@@ -248,59 +266,15 @@ impl Drop for PendingRpcCall {
 }
 
 impl<C: RpcAlignmentContext> RpcConnection<C> {
-    /// Connects with the primary token service and the configured authentication mode.
-    /// Use [`Self::connect_with_security`] to supply an expected Kerberos identity.
-    pub async fn connect(
+    /// Connects using [`RpcConnectionOptions`] or [`RpcConnectionSettings`].
+    pub async fn connect<'a>(
         url: &str,
-        options: RpcConnectionOptions<'_>,
+        options: impl Into<RpcConnectionSettings<'a>>,
         alignment_context: Option<Arc<Mutex<C>>>,
         config: &Configuration,
         handle: &Handle,
     ) -> Result<Self> {
-        Self::connect_with_token_service_aliases(
-            url,
-            options,
-            &[],
-            alignment_context,
-            config,
-            handle,
-        )
-        .await
-    }
-
-    /// Connects with additional service names for token lookup. The primary service in
-    /// `options` is tried first, followed by the aliases in the order provided.
-    pub async fn connect_with_token_service_aliases(
-        url: &str,
-        options: RpcConnectionOptions<'_>,
-        token_service_aliases: &[String],
-        alignment_context: Option<Arc<Mutex<C>>>,
-        config: &Configuration,
-        handle: &Handle,
-    ) -> Result<Self> {
-        Self::connect_with_security(
-            url,
-            options,
-            RpcConnectionSecurity {
-                token_service_aliases,
-                ..Default::default()
-            },
-            alignment_context,
-            config,
-            handle,
-        )
-        .await
-    }
-
-    /// Connects with additional token or server identity settings.
-    pub async fn connect_with_security(
-        url: &str,
-        options: RpcConnectionOptions<'_>,
-        security: RpcConnectionSecurity<'_>,
-        alignment_context: Option<Arc<Mutex<C>>>,
-        config: &Configuration,
-        handle: &Handle,
-    ) -> Result<Self> {
+        let options = options.into();
         let client_id = Uuid::new_v4().to_bytes_le().to_vec();
         let next_call_id = AtomicI32::new(0);
         let call_map = Arc::new(Mutex::new(CallMap::Open(HashMap::new())));
@@ -310,11 +284,11 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
         // header and the mechanism use the same credential. Reading the token file is blocking
         // I/O, so it runs on the blocking pool, within the RPC timeout.
         let token_services: Vec<String> = std::iter::once(options.token_service.to_owned())
-            .chain(security.token_service_aliases.iter().cloned())
+            .chain(options.token_service_aliases.iter().cloned())
             .collect();
-        let supplied_token = security.token.is_some();
+        let supplied_token = options.token.is_some();
         let resolve = {
-            let supplied = security.token;
+            let supplied = options.token;
             let use_token_file = options.auth.is_none();
             let token_kind = options.token_kind.to_owned();
             let services = token_services.clone();
@@ -359,7 +333,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
             stream.write_all(&(0i8).to_be_bytes()).await?;
         }
 
-        let kerberos_endpoint = if let Some(principal) = security.server_principal {
+        let kerberos_endpoint = if let Some(principal) = options.server_principal {
             Some(KerberosEndpoint {
                 principal,
                 address: url.to_owned(),
@@ -827,7 +801,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        PendingRpcCall, RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSecurity,
+        PendingRpcCall, RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSettings,
         connect_with_timeout,
     };
     use crate::config::Configuration;
@@ -1021,32 +995,24 @@ mod tests {
                 header
             });
 
-            let options = RpcConnectionOptions {
+            let options = RpcConnectionSettings {
                 protocol: "org.apache.hadoop.example.Protocol",
                 token_kind: "EXAMPLE_TOKEN",
                 token_service: "example",
                 effective_user: None,
                 auth: None,
-            };
-            let security = || RpcConnectionSecurity {
+                token_service_aliases: &[],
                 token: Some(crate::security::user::Token::new(
                     b"id".to_vec(),
                     b"pw".to_vec(),
                     "EXAMPLE_TOKEN",
                     "example",
                 )),
-                ..Default::default()
+                server_principal: None,
             };
             // The server never answers the SASL negotiation, so this times out.
-            let _ = RpcConnection::<()>::connect_with_security(
-                &url,
-                options,
-                security(),
-                None,
-                &config,
-                runtime.handle(),
-            )
-            .await;
+            let _ =
+                RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle()).await;
             server.await.unwrap()
         });
 
@@ -1209,21 +1175,20 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let options = || RpcConnectionOptions {
+        let options = || RpcConnectionSettings {
             protocol: "org.apache.hadoop.example.Protocol",
             token_kind: "EXAMPLE_TOKEN",
             token_service: "example",
             effective_user: None,
             auth: None,
-        };
-        let security = || RpcConnectionSecurity {
+            token_service_aliases: &[],
             token: Some(crate::security::user::Token::new(
                 b"id".to_vec(),
                 b"pw".to_vec(),
                 "EXAMPLE_TOKEN",
                 "example",
             )),
-            ..Default::default()
+            server_principal: None,
         };
 
         // A server that asks a client with a token for SIMPLE authentication is not one that
@@ -1232,15 +1197,7 @@ mod tests {
         let error = runtime
             .block_on(async {
                 let url = simple_only_server().await;
-                RpcConnection::<()>::connect_with_security(
-                    &url,
-                    options(),
-                    security(),
-                    None,
-                    &config,
-                    runtime.handle(),
-                )
-                .await
+                RpcConnection::<()>::connect(&url, options(), None, &config, runtime.handle()).await
             })
             .err()
             .unwrap();
@@ -1263,15 +1220,8 @@ mod tests {
         let error = runtime
             .block_on(async {
                 let url = simple_only_server().await;
-                RpcConnection::<()>::connect_with_security(
-                    &url,
-                    options(),
-                    security(),
-                    None,
-                    &fallback,
-                    runtime.handle(),
-                )
-                .await
+                RpcConnection::<()>::connect(&url, options(), None, &fallback, runtime.handle())
+                    .await
             })
             .err()
             .unwrap();
@@ -1360,35 +1310,26 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let options = RpcConnectionOptions {
+        let options = RpcConnectionSettings {
             protocol: "org.apache.hadoop.example.Protocol",
             token_kind: "EXAMPLE_TOKEN",
             token_service: "example",
             effective_user: None,
             auth: None,
-        };
-        let security = || RpcConnectionSecurity {
+            token_service_aliases: &[],
             token: Some(crate::security::user::Token::new(
                 b"id".to_vec(),
                 b"pw".to_vec(),
                 "EXAMPLE_TOKEN",
                 "example",
             )),
-            ..Default::default()
+            server_principal: None,
         };
         let config = Configuration::new(None, None).unwrap();
         let error = runtime
             .block_on(async {
                 let url = unauthenticated_digest_server().await;
-                RpcConnection::<()>::connect_with_security(
-                    &url,
-                    options,
-                    security(),
-                    None,
-                    &config,
-                    runtime.handle(),
-                )
-                .await
+                RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle()).await
             })
             .err()
             .unwrap();

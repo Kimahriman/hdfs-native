@@ -6,9 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use bytes::Bytes;
-use hadoop_native::rpc::{
-    RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSecurity,
-};
+use hadoop_native::rpc::{RpcCallError, RpcConnection, RpcConnectionSettings};
 use hadoop_native::security::ClientAuth;
 use hadoop_native::security::KerberosServerPrincipal;
 use log::{debug, warn};
@@ -184,20 +182,17 @@ impl ProxyConnection {
                     Some(connection) if connection.is_alive() => Arc::clone(connection),
                     _ => {
                         let connection = Arc::new(
-                            RpcConnection::connect_with_security(
+                            RpcConnection::connect(
                                 &self.url,
-                                RpcConnectionOptions {
+                                RpcConnectionSettings {
                                     protocol: PROTOCOL,
                                     token_kind: TOKEN_KIND,
                                     token_service: &token_services.primary,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
-                                },
-                                {
-                                    let mut security = RpcConnectionSecurity::default();
-                                    security.server_principal = self.server_principal.clone();
-                                    security.token_service_aliases = &token_services.aliases;
-                                    security
+                                    token_service_aliases: &token_services.aliases,
+                                    token: None,
+                                    server_principal: self.server_principal.clone(),
                                 },
                                 self.alignment_context.clone(),
                                 &self.config,
