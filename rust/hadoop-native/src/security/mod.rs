@@ -1,13 +1,17 @@
 mod digest;
 pub mod gssapi;
+mod principal;
 pub mod sasl;
 pub mod user;
 
 pub use digest::DigestSaslSession;
+pub(crate) use principal::KerberosEndpoint;
+pub use principal::KerberosServerPrincipal;
 
 /// The protection a SASL connection gives its RPCs, from weakest to strongest. Hadoop configures
 /// the levels a client accepts with `hadoop.rpc.protection`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum RpcProtection {
     /// The peers are authenticated, and messages are not protected
     Authentication,
@@ -15,12 +19,6 @@ pub enum RpcProtection {
     Integrity,
     /// Messages are encrypted as well as signed
     Privacy,
-}
-
-/// Resolves a Kerberos principal pattern for a server, as Hadoop's `SecurityUtil` does: `_HOST`
-/// in `yarn/_HOST@EXAMPLE.COM` becomes the server's lowercase host name.
-pub fn server_principal(pattern: &str, host: &str) -> String {
-    pattern.replacen("_HOST", &host.to_lowercase(), 1)
 }
 
 use std::sync::Arc;

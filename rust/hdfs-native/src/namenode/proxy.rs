@@ -6,8 +6,11 @@ use std::sync::{
 use std::time::Duration;
 
 use bytes::Bytes;
-use hadoop_native::rpc::{RpcConnection, RpcConnectionOptions};
+use hadoop_native::rpc::{
+    RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSecurity,
+};
 use hadoop_native::security::ClientAuth;
+use hadoop_native::security::KerberosServerPrincipal;
 use log::{debug, warn};
 use prost::Message;
 use rand::RngExt;
@@ -41,7 +44,7 @@ const INVALID_TOKEN_EXCEPTION: &str = "org.apache.hadoop.security.token.SecretMa
 struct ProxyConnection {
     url: String,
     /// The principal this NameNode must prove it holds, from `dfs.namenode.kerberos.principal`
-    server_principal: Option<String>,
+    server_principal: Option<KerberosServerPrincipal>,
     inner: Arc<tokio::sync::Mutex<Option<Arc<RpcConnection<AlignmentContext>>>>>,
     alignment_context: Option<Arc<Mutex<AlignmentContext>>>,
     /// `ha-hdfs:<nameservice>` when this NameNode belongs to a logical name service
@@ -59,6 +62,7 @@ struct ProxyConnection {
 enum ProxyCallError {
     BeforeRequest(HdfsError),
     AfterRequest(HdfsError),
+    UnrelatedFatal(HdfsError),
 }
 
 impl ProxyCallError {
@@ -72,7 +76,9 @@ impl ProxyCallError {
 
     fn error(&self) -> &HdfsError {
         match self {
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
@@ -86,12 +92,22 @@ impl ProxyCallError {
             Self::AfterRequest(HdfsError::RPCError(exception, msg)) => {
                 NameServiceProxy::convert_rpc_error(exception, msg)
             }
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
     fn is_pre_request_connection_error(&self) -> bool {
         matches!(self, Self::BeforeRequest(HdfsError::IOError(_)))
+    }
+
+    fn is_unrelated_fatal(&self) -> bool {
+        matches!(self, Self::UnrelatedFatal(_))
+    }
+
+    fn is_authentication_error(&self) -> bool {
+        !self.is_unrelated_fatal() && NameServiceProxy::is_authentication_error(self.error())
     }
 }
 
@@ -108,10 +124,13 @@ impl ProxyConnection {
         let server_principal = config
             .get("dfs.namenode.kerberos.principal")
             .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
-            .map(|pattern| {
-                let host = url.rsplit_once(':').map_or(url.as_str(), |(host, _)| host);
-                hadoop_native::security::server_principal(pattern, host)
+            .filter(|principal| !principal.is_empty())
+            .map(|principal| KerberosServerPrincipal::Configured(principal.to_owned()))
+            .or_else(|| {
+                let pattern = config
+                    .get("dfs.namenode.kerberos.principal.pattern")
+                    .unwrap_or("*");
+                (!pattern.is_empty()).then(|| KerberosServerPrincipal::Pattern(pattern.to_owned()))
             });
         ProxyConnection {
             url,
@@ -165,7 +184,7 @@ impl ProxyConnection {
                     Some(connection) if connection.is_alive() => Arc::clone(connection),
                     _ => {
                         let connection = Arc::new(
-                            RpcConnection::connect_with_token_service_aliases(
+                            RpcConnection::connect_with_security(
                                 &self.url,
                                 RpcConnectionOptions {
                                     protocol: PROTOCOL,
@@ -173,10 +192,13 @@ impl ProxyConnection {
                                     token_service: &token_services.primary,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
-                                    token: None,
-                                    server_principal: self.server_principal.clone(),
                                 },
-                                &token_services.aliases,
+                                {
+                                    let mut security = RpcConnectionSecurity::default();
+                                    security.server_principal = self.server_principal.clone();
+                                    security.token_service_aliases = &token_services.aliases;
+                                    security
+                                },
                                 self.alignment_context.clone(),
                                 &self.config,
                                 &self.handle,
@@ -189,19 +211,19 @@ impl ProxyConnection {
                     }
                 }
             };
-            let result: Result<Bytes> = connection
-                .call(method_name, message)
-                .await
-                .map_err(HdfsError::from);
+            let result = connection
+                .call_with_error_context(method_name, message)
+                .await;
 
             #[cfg(feature = "integration-test")]
             let result = if result.is_ok()
                 && crate::test::NAMENODE_RESPONSE_FAULT_INJECTOR.swap(false, Ordering::SeqCst)
             {
-                Err(HdfsError::IOError(std::io::Error::new(
+                Err(hadoop_native::HadoopError::IOError(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
                     "Injected NameNode response failure",
-                )))
+                ))
+                .into())
             } else {
                 result
             };
@@ -210,10 +232,8 @@ impl ProxyConnection {
                 Ok(bytes) => return Ok(bytes),
                 // An ambiguous response can be retried for reads, but retrying a write could
                 // replay a mutation that the NameNode already committed.
-                Err(HdfsError::IOError(ref e))
-                    if (!write || e.kind() == std::io::ErrorKind::NotConnected) && attempt == 0 =>
-                {
-                    warn!("IO error on RPC call, retrying: {:?}", e);
+                Err(error) if attempt == 0 && error.can_retry_after_disconnect(!write) => {
+                    warn!("Connection error on RPC call, retrying: {error:?}");
                     // Drop only the connection that failed. Other calls that failed on it may
                     // already have reconnected, and that new connection is still good.
                     let mut cached = self.inner.lock().await;
@@ -225,7 +245,12 @@ impl ProxyConnection {
                     }
                     continue;
                 }
-                Err(error) => return Err(ProxyCallError::after_request(error)),
+                Err(RpcCallError::UnrelatedFatal(error)) => {
+                    return Err(ProxyCallError::UnrelatedFatal(error.into()));
+                }
+                Err(error) => {
+                    return Err(ProxyCallError::after_request(error.into_error().into()));
+                }
             }
         }
         unreachable!()
@@ -472,9 +497,10 @@ impl NameServiceProxy {
     }
 
     fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
-        Self::is_safe_failover_error(error.error())
-            || error.is_pre_request_connection_error()
-            || Self::is_safe_io_error(error.error())
+        !error.is_unrelated_fatal()
+            && (Self::is_safe_failover_error(error.error())
+                || error.is_pre_request_connection_error()
+                || Self::is_safe_io_error(error.error()))
     }
 
     pub(crate) async fn call(
@@ -510,7 +536,7 @@ impl NameServiceProxy {
                     }
                 }
                 Err(e) => {
-                    if Self::is_authentication_error(e.error()) {
+                    if e.is_authentication_error() {
                         return Err(e);
                     }
                     debug!("Couldn't get HA service status: {:?}", e.error());
@@ -568,7 +594,7 @@ impl NameServiceProxy {
             // If it succeeds, return that result, otherwise just fallback to the active
             match result {
                 Ok(res) => return Ok(res),
-                Err(e) if Self::is_authentication_error(e.error()) => {
+                Err(e) if e.is_authentication_error() => {
                     return Err(e.into_error());
                 }
                 Err(e) => warn!(
@@ -614,17 +640,18 @@ impl NameServiceProxy {
                 // Authentication failures are caused by the client's credentials, not by
                 // the endpoint, so matching Hadoop's FailoverOnNetworkExceptionRetry means
                 // returning them without trying another NameNode.
-                Err(e) if Self::is_authentication_error(e.error()) => {
+                Err(e) if e.is_authentication_error() => {
                     return Err(e.into_error());
                 }
                 // An error the server raised for the call, or one that closed the connection, is
                 // returned immediately unless it says the server can't serve the call
                 Err(e)
-                    if matches!(
-                        e.error(),
-                        HdfsError::RPCError(exception, _) | HdfsError::FatalRPCError(exception, _)
-                            if !Self::is_retriable(exception)
-                    ) =>
+                    if !e.is_unrelated_fatal()
+                        && matches!(
+                            e.error(),
+                            HdfsError::RPCError(exception, _) | HdfsError::FatalRPCError(exception, _)
+                                if !Self::is_retriable(exception)
+                        ) =>
                 {
                     return Err(e.into_error());
                 }
@@ -650,11 +677,12 @@ impl NameServiceProxy {
                     failovers += 1;
                     let num_proxies = self.proxy_connections.len() as u32;
                     if failovers.is_multiple_of(num_proxies) {
-                        // Back off once per pass over the servers, starting at the base delay
+                        // Back off once per pass over the servers, preserving the HDFS retry index
                         let delay = exponential_failover_sleep(
                             self.failover_sleep_base_millis,
                             self.failover_sleep_max_millis,
-                            failovers / num_proxies - 1,
+                            failovers / num_proxies,
+                            rand::rng().random_range(0.5..1.5),
                         );
                         // Spawned on the client's runtime, so the timer works from any caller
                         let sleep = {
@@ -683,14 +711,15 @@ impl NameServiceProxy {
     }
 }
 
-/// Capped first and then jittered by [0.5, 1.5), as Hadoop's exponential retry policy does, so
-/// retrying clients spread out instead of all waking at the cap.
-fn exponential_failover_sleep(base_millis: u64, max_millis: u64, failovers: u32) -> Duration {
-    let capped = base_millis
-        .saturating_mul(1u64 << failovers.min(32))
-        .min(max_millis);
-    let jittered = (capped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
-    Duration::from_millis(jittered)
+fn exponential_failover_sleep(
+    base_millis: u64,
+    max_millis: u64,
+    failovers: u32,
+    jitter: f64,
+) -> Duration {
+    let uncapped = base_millis.saturating_mul(1u64 << failovers.min(32));
+    let jittered = (uncapped as f64 * jitter) as u64;
+    Duration::from_millis(jittered.min(max_millis))
 }
 
 #[cfg(test)]
@@ -824,6 +853,15 @@ mod tests {
     }
 
     #[test]
+    fn test_fatal_standby_only_retries_the_rejected_write() {
+        let fatal = || HdfsError::FatalRPCError(STANDBY_EXCEPTION.to_owned(), "standby".into());
+        let rejected = ProxyCallError::after_request(fatal());
+        let ambiguous = ProxyCallError::UnrelatedFatal(fatal());
+        assert!(NameServiceProxy::is_safe_write_failover_error(&rejected));
+        assert!(!NameServiceProxy::is_safe_write_failover_error(&ambiguous));
+    }
+
+    #[test]
     fn test_known_unreachable_io_errors_can_fail_over_writes() {
         let safe_errors = [
             ErrorKind::AddrNotAvailable,
@@ -852,14 +890,21 @@ mod tests {
 
     #[test]
     fn test_exponential_failover_sleep() {
-        for _ in 0..100 {
-            let first_backoff = exponential_failover_sleep(500, 15000, 1);
-
-            assert!(first_backoff >= Duration::from_millis(500));
-            assert!(first_backoff <= Duration::from_millis(1500));
-            let capped = exponential_failover_sleep(500, 15000, 20);
-            assert!(capped >= Duration::from_millis(7500));
-            assert!(capped <= Duration::from_millis(22500));
-        }
+        assert_eq!(
+            exponential_failover_sleep(500, 15_000, 1, 0.5),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            exponential_failover_sleep(500, 15_000, 1, 1.0),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            exponential_failover_sleep(500, 15_000, 5, 0.5),
+            Duration::from_millis(8_000)
+        );
+        assert_eq!(
+            exponential_failover_sleep(500, 15_000, 5, 1.49),
+            Duration::from_millis(15_000)
+        );
     }
 }

@@ -94,15 +94,11 @@ impl Configuration {
             .collect()
     }
 
-    /// The Kerberos principal a ResourceManager at `address` must prove it holds, with `_HOST`
-    /// replaced by the address's host.
-    pub(crate) fn server_principal_for(&self, address: &str) -> Option<String> {
-        let pattern = self
-            .get(RM_PRINCIPAL)
+    /// The configured Kerberos principal or principal template for ResourceManagers.
+    pub(crate) fn server_principal(&self) -> Option<&str> {
+        self.get(RM_PRINCIPAL)
             .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())?;
-        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
-        Some(hadoop_native::security::server_principal(pattern, host))
+            .filter(|principal| !principal.is_empty())
     }
 
     pub(crate) fn failover_max_attempts(&self) -> Result<u32> {

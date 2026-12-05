@@ -6,8 +6,11 @@ use std::sync::{
 use std::time::Duration;
 
 use bytes::Bytes;
-use hadoop_native::rpc::{RpcConnection, RpcConnectionOptions};
+use hadoop_native::rpc::{
+    RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSecurity,
+};
 use hadoop_native::security::ClientAuth;
+use hadoop_native::security::KerberosServerPrincipal;
 use log::{debug, warn};
 use prost::Message;
 use rand::RngExt;
@@ -80,7 +83,7 @@ impl RpcProtocol {
 struct ProxyConnection {
     address: String,
     /// The principal this ResourceManager must prove it holds, from `yarn.resourcemanager.principal`
-    server_principal: Option<String>,
+    server_principal: Option<KerberosServerPrincipal>,
     /// This endpoint's own token service, as tokens issued by it name it
     endpoint_service: String,
     inner: tokio::sync::Mutex<Option<Arc<RpcConnection<()>>>>,
@@ -98,6 +101,7 @@ struct ProxyConnection {
 enum ProxyCallError {
     BeforeRequest(YarnError),
     AfterRequest(YarnError),
+    UnrelatedFatal(YarnError),
 }
 
 impl ProxyCallError {
@@ -111,7 +115,9 @@ impl ProxyCallError {
 
     fn error(&self) -> &YarnError {
         match self {
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
@@ -125,12 +131,18 @@ impl ProxyCallError {
             Self::AfterRequest(YarnError::RPCError(exception, message)) => {
                 YarnError::from_rpc_exception(exception, message)
             }
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
     fn is_pre_request_connection_error(&self) -> bool {
         matches!(self, Self::BeforeRequest(YarnError::IOError(_)))
+    }
+
+    fn is_unrelated_fatal(&self) -> bool {
+        matches!(self, Self::UnrelatedFatal(_))
     }
 }
 
@@ -154,7 +166,9 @@ impl ProxyConnection {
                 token_service_aliases.push(candidate);
             }
         }
-        let server_principal = config.server_principal_for(&address);
+        let server_principal = config
+            .server_principal()
+            .map(|principal| KerberosServerPrincipal::Configured(principal.to_owned()));
         Self {
             address,
             server_principal,
@@ -182,7 +196,7 @@ impl ProxyConnection {
                     Some(connection) if connection.is_alive() => Arc::clone(connection),
                     _ => {
                         let connection = Arc::new(
-                            RpcConnection::connect_with_token_service_aliases(
+                            RpcConnection::connect_with_security(
                                 &self.address,
                                 RpcConnectionOptions {
                                     protocol: &self.rpc_protocol.protocol,
@@ -190,10 +204,13 @@ impl ProxyConnection {
                                     token_service: &self.rpc_protocol.token_service,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
-                                    token: None,
-                                    server_principal: self.server_principal.clone(),
                                 },
-                                &self.token_service_aliases,
+                                {
+                                    let mut security = RpcConnectionSecurity::default();
+                                    security.server_principal = self.server_principal.clone();
+                                    security.token_service_aliases = &self.token_service_aliases;
+                                    security
+                                },
                                 None,
                                 &self.config,
                                 &self.handle,
@@ -208,16 +225,12 @@ impl ProxyConnection {
             };
 
             match connection
-                .call(method_name, message)
+                .call_with_error_context(method_name, message)
                 .await
-                .map_err(YarnError::from)
             {
                 Ok(bytes) => return Ok(bytes),
-                Err(YarnError::IOError(error))
-                    if (!write || error.kind() == std::io::ErrorKind::NotConnected)
-                        && attempt == 0 =>
-                {
-                    warn!("IO error on YARN RPC call, retrying: {error:?}");
+                Err(error) if attempt == 0 && error.can_retry_after_disconnect(!write) => {
+                    warn!("Connection error on YARN RPC call, retrying: {error:?}");
                     // Drop only the connection that failed. Other calls that failed on it may
                     // already have reconnected, and that new connection is still good.
                     let mut cached = self.inner.lock().await;
@@ -228,7 +241,12 @@ impl ProxyConnection {
                         *cached = None;
                     }
                 }
-                Err(error) => return Err(ProxyCallError::after_request(error)),
+                Err(RpcCallError::UnrelatedFatal(error)) => {
+                    return Err(ProxyCallError::UnrelatedFatal(error.into()));
+                }
+                Err(error) => {
+                    return Err(ProxyCallError::after_request(error.into_error().into()));
+                }
             }
         }
 
@@ -392,10 +410,14 @@ impl YarnProxy {
                         .store(connection_index, Ordering::SeqCst);
                     return Ok(bytes);
                 }
-                Err(error) if is_authentication_error(error.error()) => {
+                Err(error)
+                    if !error.is_unrelated_fatal() && is_authentication_error(error.error()) =>
+                {
                     return Err(error.into_error());
                 }
-                Err(error) if is_non_retriable_rpc_error(error.error()) => {
+                Err(error)
+                    if !error.is_unrelated_fatal() && is_non_retriable_rpc_error(error.error()) =>
+                {
                     return Err(error.into_error());
                 }
                 Err(error) if write && !is_safe_write_failover_error(&error) => {
@@ -468,6 +490,9 @@ fn is_non_retriable_rpc_error(error: &YarnError) -> bool {
 }
 
 fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
+    if error.is_unrelated_fatal() {
+        return false;
+    }
     if matches!(
         error.error(),
         YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _)
@@ -559,6 +584,18 @@ mod tests {
             "try again".to_owned(),
         ));
         assert!(is_safe_write_failover_error(&retriable));
+
+        let fatal = ProxyCallError::after_request(YarnError::FatalRPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "connection closed".to_owned(),
+        ));
+        assert!(is_safe_write_failover_error(&fatal));
+
+        let unrelated_fatal = ProxyCallError::UnrelatedFatal(YarnError::FatalRPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "connection closed".to_owned(),
+        ));
+        assert!(!is_safe_write_failover_error(&unrelated_fatal));
 
         let connect_error = ProxyCallError::before_request(YarnError::IOError(
             std::io::Error::from(std::io::ErrorKind::ConnectionRefused),

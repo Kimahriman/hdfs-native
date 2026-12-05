@@ -34,6 +34,8 @@ pub enum YarnFeatures {
     /// [`MiniYarn::fail_over_resource_manager`] keeps running applications. Implies
     /// [`YarnFeatures::Recovery`].
     HA,
+    /// Kerberos authentication with a local KDC and a single ResourceManager.
+    Kerberos,
 }
 
 impl YarnFeatures {
@@ -41,6 +43,7 @@ impl YarnFeatures {
         match self {
             Self::Recovery => "recovery",
             Self::HA => "ha",
+            Self::Kerberos => "kerberos",
         }
     }
 }
@@ -201,6 +204,13 @@ impl MiniYarn {
     /// Return the RPC addresses of all ResourceManagers, `rm0` first.
     pub fn resource_manager_addresses(&self) -> &[String] {
         &self.resource_manager_addresses
+    }
+
+    /// Test Kerberos configuration, principal, and keytab for a secured cluster.
+    pub fn kerberos_test_directory(&self) -> Option<&std::path::Path> {
+        self.features
+            .contains(&YarnFeatures::Kerberos)
+            .then(|| self.work_dir.path())
     }
 
     /// Client settings that reach this cluster's ResourceManagers, with HA settings when the

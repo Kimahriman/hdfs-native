@@ -85,7 +85,7 @@ use super::RpcProtection;
 use crate::{HadoopError as HdfsError, Result};
 
 use super::{
-    sasl::SaslSession,
+    sasl::{RpcSaslSession, SaslSession},
     user::{Token, UserInfo},
 };
 
@@ -574,7 +574,7 @@ impl DigestSaslSession {
     }
 }
 
-impl SaslSession for DigestSaslSession {
+impl RpcSaslSession for DigestSaslSession {
     fn protection(&self) -> RpcProtection {
         // Before the QOP is chosen nothing is protected
         self.negotiated.unwrap_or(RpcProtection::Authentication)
@@ -583,7 +583,9 @@ impl SaslSession for DigestSaslSession {
     fn is_complete(&self) -> bool {
         matches!(self.state, DigestState::Completed(_))
     }
+}
 
+impl SaslSession for DigestSaslSession {
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, DigestState::Errored) {
             DigestState::Pending => {

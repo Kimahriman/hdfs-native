@@ -5,6 +5,7 @@
 //! top of these primitives.
 
 pub mod config;
+pub mod glob;
 #[doc(hidden)]
 pub mod proto;
 pub mod rpc;

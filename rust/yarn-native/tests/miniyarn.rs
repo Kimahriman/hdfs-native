@@ -57,6 +57,63 @@ fn cluster_information() {
 }
 
 #[test]
+fn kerberos_resource_manager() {
+    const ADDRESS: &str = "YARN_NATIVE_KERBEROS_TEST_ADDRESS";
+
+    if let Ok(address) = std::env::var(ADDRESS) {
+        let directory =
+            std::path::PathBuf::from(std::env::var_os("YARN_NATIVE_KERBEROS_TEST_DIR").unwrap());
+        let principal = std::fs::read_to_string(directory.join("principal")).unwrap();
+        let realm = principal.split_once('@').unwrap().1;
+        let keytab = directory.join("yarn.keytab");
+        let conf_dir = tempfile::tempdir().unwrap();
+        runtime().block_on(async {
+            let client = YarnClientBuilder::new()
+                .with_config_dir(conf_dir.path().to_string_lossy())
+                .with_config([
+                    ("yarn.resourcemanager.address", address),
+                    (
+                        "yarn.resourcemanager.principal",
+                        format!("yarn/_HOST@{realm}"),
+                    ),
+                    ("hadoop.security.authentication", "kerberos".into()),
+                ])
+                .with_kerberos_principal(&principal)
+                .with_kerberos_keytab(keytab.to_string_lossy())
+                .build_async()
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .get_cluster_metrics()
+                    .await
+                    .unwrap()
+                    .num_node_managers,
+                1
+            );
+        });
+        return;
+    }
+
+    let cluster = MiniYarn::with_features(&[YarnFeatures::Kerberos]).unwrap();
+    let directory = cluster.kerberos_test_directory().unwrap();
+    // Isolate the Kerberos environment from the other Rust tests.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kerberos_resource_manager", "--nocapture"])
+        .env(ADDRESS, cluster.resource_manager_address())
+        .env("KRB5_CONFIG", directory.join("krb5.conf"))
+        .env("YARN_NATIVE_KERBEROS_TEST_DIR", directory)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
 fn application_lifecycle() {
     runtime().block_on(async {
         let cluster = MiniYarn::new().expect("failed to start MiniYARNCluster");

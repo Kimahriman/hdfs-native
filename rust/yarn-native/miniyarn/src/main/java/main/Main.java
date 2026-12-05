@@ -3,6 +3,8 @@ package main;
 import java.io.File;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -13,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.hadoop.ha.HAServiceProtocol.RequestSource;
 import org.apache.hadoop.ha.HAServiceProtocol.StateChangeRequestInfo;
+import org.apache.hadoop.minikdc.MiniKdc;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
 import org.apache.hadoop.yarn.server.MiniYARNCluster;
 
@@ -49,6 +53,28 @@ public final class Main {
 
         YarnConfiguration conf = new YarnConfiguration();
         conf.setBoolean(YarnConfiguration.YARN_MINICLUSTER_FIXED_PORTS, false);
+
+        MiniKdc kdc = flags.contains("kerberos")
+            ? new MiniKdc(MiniKdc.createConf(), new File(workDir, "kdc")) : null;
+        if (kdc != null) {
+            kdc.setTransport("UDP");
+            kdc.start();
+            File keytab = new File(workDir, "yarn.keytab");
+            kdc.createPrincipal(keytab, "yarn/localhost", "HTTP/localhost");
+            String principal = "yarn/localhost@" + kdc.getRealm();
+            Files.copy(kdc.getKrb5conf().toPath(), new File(workDir, "krb5.conf").toPath());
+            Files.write(new File(workDir, "principal").toPath(),
+                principal.getBytes(StandardCharsets.UTF_8));
+            conf.set("hadoop.security.authentication", "kerberos");
+            conf.set(YarnConfiguration.RM_ADDRESS, "127.0.0.1:0");
+            conf.set(YarnConfiguration.RM_PRINCIPAL, principal);
+            conf.set(YarnConfiguration.RM_KEYTAB, keytab.getAbsolutePath());
+            conf.set(YarnConfiguration.NM_PRINCIPAL, principal);
+            conf.set(YarnConfiguration.NM_KEYTAB, keytab.getAbsolutePath());
+            UserGroupInformation.setConfiguration(conf);
+            // The mini-cluster's server threads inherit the JVM login user.
+            UserGroupInformation.loginUserFromKeytab(principal, keytab.getAbsolutePath());
+        }
 
         if (recovery) {
             // Keep application state on disk so a restarted or newly active ResourceManager
@@ -97,7 +123,13 @@ public final class Main {
         AtomicBoolean stopped = new AtomicBoolean(false);
         Runnable stopCluster = () -> {
             if (stopped.compareAndSet(false, true)) {
-                cluster.stop();
+                try {
+                    cluster.stop();
+                } finally {
+                    if (kdc != null) {
+                        kdc.stop();
+                    }
+                }
             }
         };
         Runtime.getRuntime().addShutdownHook(new Thread(stopCluster, "miniyarn-shutdown"));

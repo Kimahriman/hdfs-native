@@ -19,16 +19,15 @@ use crate::proto::common::{
 use crate::security::DigestSaslSession;
 use crate::{HadoopError as HdfsError, Result};
 
-use super::RpcProtection;
 use super::gssapi::GssapiSession;
 use super::user::{Token, User, UserInfo};
+use super::{KerberosEndpoint, RpcProtection};
 
 const SASL_CALL_ID: i32 = -33;
-/// Largest SASL response accepted, matching Hadoop's default `ipc.maximum.response.length`.
-/// The length prefix comes from the peer before it has authenticated, so it must be bounded.
-pub(crate) const MAX_SASL_RESPONSE_LENGTH: usize = 128 * 1024 * 1024;
-/// Largest handshake message accepted before authentication completes
-const MAX_HANDSHAKE_LENGTH: usize = 1024 * 1024;
+const MAX_HANDSHAKE_LENGTH: i32 = 1024 * 1024;
+const FRAME_READ_CHUNK_SIZE: usize = 64 * 1024;
+const SASL_WRITE_CHUNK_SIZE: usize = 16 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthMethod {
     Simple,
@@ -49,13 +48,7 @@ impl AuthMethod {
 pub trait SaslSession: Send + Sync {
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)>;
 
-    /// The protection the negotiated mechanism gives the connection's RPCs.
-    fn protection(&self) -> RpcProtection;
-
     fn has_security_layer(&self) -> bool;
-
-    /// Whether the mechanism finished, including authenticating the server where it does so.
-    fn is_complete(&self) -> bool;
 
     fn encode(&mut self, buf: &[u8]) -> Result<Vec<u8>>;
 
@@ -64,7 +57,12 @@ pub trait SaslSession: Send + Sync {
     fn get_user_info(&self) -> Result<UserInfo>;
 }
 
-#[allow(clippy::too_many_arguments)]
+/// State required by the RPC negotiation for its built-in mechanisms.
+pub(super) trait RpcSaslSession: SaslSession {
+    fn protection(&self) -> RpcProtection;
+    fn is_complete(&self) -> bool;
+}
+
 /// Describes a SASL message without its payload, which can carry credentials or wrapped data.
 fn sasl_summary(message: &RpcSaslProto) -> String {
     format!(
@@ -87,21 +85,27 @@ pub(crate) async fn negotiate_sasl_session(
     explicit_token: bool,
     sasl: bool,
     handle: Handle,
-    server_principal: Option<String>,
+    kerberos_endpoint: Option<KerberosEndpoint>,
 ) -> Result<(UserInfo, SaslReader, SaslWriter)> {
     let (reader, writer) = stream.into_split();
     let mut reader = SaslReader::new(reader);
     let mut writer = SaslWriter::new(writer);
 
     let security_enabled = config.security_enabled();
-    let token_present = token.is_some();
+    let protections = required_protections(config)?;
+    let simple_allowed = allows_simple(
+        security_enabled,
+        explicit_token,
+        config.ipc_client_fallback_to_simple_auth_allowed(),
+        &protections,
+    );
     // The caller decided with `needs_sasl` and told the server in the connection header
     if !sasl {
+        if !simple_allowed {
+            return Err(simple_refused());
+        }
         return Ok((User::get_simple_user(effective_user), reader, writer));
     }
-
-    // Checked before any mechanism is chosen, so a bad setting fails the connection
-    let protections = required_protections(config)?;
 
     let rpc_sasl = RpcSaslProto {
         state: SaslState::Negotiate as i32,
@@ -112,7 +116,7 @@ pub(crate) async fn negotiate_sasl_session(
 
     let mut done = false;
     let mut negotiated = false;
-    let mut session: Option<Box<dyn SaslSession>> = None;
+    let mut session: Option<Box<dyn RpcSaslSession>> = None;
     while !done {
         let mut response: Option<RpcSaslProto> = None;
         let mut message = reader.read_response().await?;
@@ -134,7 +138,7 @@ pub(crate) async fn negotiate_sasl_session(
                 let effective_user = effective_user.clone();
                 let auth = auth.clone();
                 let token = token.clone();
-                let server_principal = server_principal.clone();
+                let kerberos_endpoint = kerberos_endpoint.clone();
                 let protections = protections.clone();
                 let (mut selected_auth, selected_session) = run_blocking(&handle, move || {
                     select_method(
@@ -143,12 +147,15 @@ pub(crate) async fn negotiate_sasl_session(
                         auth,
                         token,
                         security_enabled,
-                        server_principal.as_deref(),
+                        kerberos_endpoint.as_ref(),
                         &protections,
                     )
                 })
                 .await?;
                 session = selected_session;
+                if session.is_none() && !simple_allowed {
+                    return Err(simple_refused());
+                }
 
                 let token = if session.is_some() {
                     let (token, finished) =
@@ -222,22 +229,8 @@ pub(crate) async fn negotiate_sasl_session(
         ));
     }
 
-    // No session means the server asked for simple authentication. That is a downgrade when the
-    // client is configured for secure authentication, like in Hadoop's Java client, or when the
-    // caller supplied a token: the services that take one, such as YARN's ApplicationMaster and
-    // NodeManager endpoints, never accept simple authentication.
-    // A connection given its own token is to a service that issues tokens, which never accept
-    // SIMPLE, so the fallback setting does not apply to it
-    if session.is_none()
-        && (security_enabled || token_present)
-        && (explicit_token || !config.ipc_client_fallback_to_simple_auth_allowed())
-    {
-        return Err(HdfsError::SASLError(
-            "The server only accepts SIMPLE authentication from this client, but the client is \
-             configured for secure authentication or was given a token. Set \
-             ipc.client.fallback-to-simple-auth-allowed to allow it"
-                .to_string(),
-        ));
+    if session.is_none() && !simple_allowed {
+        return Err(simple_refused());
     }
 
     // The mechanism must give at least the protection the client is configured to accept
@@ -269,12 +262,34 @@ pub(crate) async fn negotiate_sasl_session(
     Ok((user_info, reader, writer))
 }
 
-/// The protections a client accepts, from `hadoop.rpc.protection`. Like Hadoop, the default is
-/// authentication only.
+fn allows_simple(
+    security_enabled: bool,
+    explicit_token: bool,
+    fallback_allowed: bool,
+    protections: &[RpcProtection],
+) -> bool {
+    !explicit_token
+        && (!security_enabled || fallback_allowed)
+        && protections.contains(&RpcProtection::Authentication)
+}
+
+fn simple_refused() -> HdfsError {
+    HdfsError::SASLError(
+        "SIMPLE authentication is disabled by the client's authentication or RPC protection policy"
+            .into(),
+    )
+}
+
+/// Explicit protection settings are an allowlist. Without a setting, preserve the Rust client's
+/// behavior of accepting the strongest protection the peer offers.
 pub(crate) fn required_protections(config: &Configuration) -> Result<Vec<RpcProtection>> {
-    let value = config
-        .get("hadoop.rpc.protection")
-        .unwrap_or("authentication");
+    let Some(value) = config.get("hadoop.rpc.protection") else {
+        return Ok(vec![
+            RpcProtection::Authentication,
+            RpcProtection::Integrity,
+            RpcProtection::Privacy,
+        ]);
+    };
     let mut protections = Vec::new();
     for item in value
         .split(',')
@@ -321,7 +336,7 @@ pub(crate) fn resolve_token(
 }
 
 async fn step_session(
-    session_slot: &mut Option<Box<dyn SaslSession>>,
+    session_slot: &mut Option<Box<dyn RpcSaslSession>>,
     token: Option<&[u8]>,
     handle: &Handle,
 ) -> Result<(Vec<u8>, bool)> {
@@ -369,9 +384,9 @@ fn select_method(
     client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
     token: Option<Token>,
     security_enabled: bool,
-    server_principal: Option<&str>,
+    kerberos_endpoint: Option<&KerberosEndpoint>,
     protections: &[RpcProtection],
-) -> Result<(SaslAuth, Option<Box<dyn SaslSession>>)> {
+) -> Result<(SaslAuth, Option<Box<dyn RpcSaslSession>>)> {
     let offered = |method: AuthMethod| {
         auths.iter().filter(move |auth| {
             AuthMethod::parse(&auth.method) == Some(method) && valid_mechanism(auth, method)
@@ -391,14 +406,16 @@ fn select_method(
     }
 
     // Without Hadoop security the client has no Kerberos credentials to offer
-    if let (true, Some(target)) = (security_enabled, server_principal) {
+    if let (true, Some(endpoint)) = (security_enabled, kerberos_endpoint) {
         for auth in offered(AuthMethod::Kerberos) {
+            let (target, delegate) = endpoint.resolve(auth.protocol(), auth.server_id())?;
             // Without a usable Kerberos credential, another offer may still work
             match GssapiSession::new(
-                target,
+                &target,
                 effective_user.clone(),
                 client_auth.clone(),
                 protections.to_vec(),
+                delegate,
             ) {
                 Ok(session) => return Ok((auth.clone(), Some(Box::new(session)))),
                 Err(error) => log::debug!("Kerberos is not usable here: {error:?}"),
@@ -409,13 +426,21 @@ fn select_method(
     // SIMPLE is only used when nothing else is offered and usable
     match offered(AuthMethod::Simple).next() {
         Some(auth) => Ok((auth.clone(), None)),
+        None if security_enabled
+            && kerberos_endpoint.is_none()
+            && offered(AuthMethod::Kerberos).next().is_some() =>
+        {
+            Err(HdfsError::SASLError(
+                "Configure an expected Kerberos server principal before connecting".into(),
+            ))
+        }
         None => Err(HdfsError::NoSASLMechanism),
     }
 }
 
 pub(crate) struct SaslReader {
     stream: OwnedReadHalf,
-    session: Option<Arc<Mutex<Box<dyn SaslSession>>>>,
+    session: Option<Arc<Mutex<Box<dyn RpcSaslSession>>>>,
     buffer: Bytes,
 }
 
@@ -428,7 +453,7 @@ impl SaslReader {
         }
     }
 
-    fn set_session(&mut self, session: Arc<Mutex<Box<dyn SaslSession>>>) {
+    fn set_session(&mut self, session: Arc<Mutex<Box<dyn RpcSaslSession>>>) {
         self.session = Some(session);
     }
 
@@ -436,24 +461,24 @@ impl SaslReader {
         let mut buf = [0u8; 4];
         self.stream.read_exact(&mut buf).await?;
 
-        let msg_length = u32::from_be_bytes(buf) as usize;
-        // Before authentication only small handshake messages are expected. Wrapped responses
-        // only follow authentication, so only they may be large.
+        let msg_length = i32::from_be_bytes(buf);
+        // Only handshake frames have a size limit below the signed wire bound.
         let limit = if self.session.is_some() {
-            MAX_SASL_RESPONSE_LENGTH
+            i32::MAX
         } else {
             MAX_HANDSHAKE_LENGTH
         };
-        if msg_length > limit {
+        if !(1..=limit).contains(&msg_length) {
             return Err(HdfsError::SASLError(format!(
-                "server sent a {msg_length} byte SASL message, over the {limit} byte limit"
+                "invalid SASL message length {msg_length} with a {limit} byte limit"
             )));
         }
 
-        let mut buf = BytesMut::zeroed(msg_length);
-        self.stream.read_exact(&mut buf).await?;
-
-        let mut bytes = buf.freeze();
+        let mut bytes = BytesMut::new();
+        while let Some(chunk) = next_frame_chunk(&mut bytes, msg_length as usize) {
+            self.stream.read_exact(chunk).await?;
+        }
+        let mut bytes = bytes.freeze();
         let rpc_response = RpcResponseHeaderProto::decode_length_delimited(&mut bytes)?;
         debug!("RPC response: {:?}", rpc_response);
 
@@ -480,7 +505,25 @@ impl SaslReader {
         Ok(sasl_response)
     }
 
-    pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize> {
+    pub(crate) async fn read_rpc_frame(&mut self) -> Result<Bytes> {
+        let mut prefix = [0; 4];
+        self.read_exact(&mut prefix).await?;
+        let length = i32::from_be_bytes(prefix);
+        if length <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid RPC response length {length}"),
+            )
+            .into());
+        }
+        let mut bytes = BytesMut::new();
+        while let Some(chunk) = next_frame_chunk(&mut bytes, length as usize) {
+            self.read_exact(chunk).await?;
+        }
+        Ok(bytes.freeze())
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize> {
         if let Some(session) = self.session.clone() {
             let read_len = buf.len();
             let mut bytes_remaining = read_len;
@@ -517,9 +560,19 @@ impl SaslReader {
     }
 }
 
+fn next_frame_chunk(buffer: &mut BytesMut, length: usize) -> Option<&mut [u8]> {
+    let start = buffer.len();
+    if start == length {
+        return None;
+    }
+    // Grow only as the body arrives so the prefix alone cannot trigger a large allocation.
+    buffer.resize(start + (length - start).min(FRAME_READ_CHUNK_SIZE), 0);
+    Some(&mut buffer[start..])
+}
+
 pub(crate) struct SaslWriter {
     stream: OwnedWriteHalf,
-    session: Option<Arc<Mutex<Box<dyn SaslSession>>>>,
+    session: Option<Arc<Mutex<Box<dyn RpcSaslSession>>>>,
 }
 
 impl SaslWriter {
@@ -530,7 +583,7 @@ impl SaslWriter {
         }
     }
 
-    fn set_session(&mut self, session: Arc<Mutex<Box<dyn SaslSession>>>) {
+    fn set_session(&mut self, session: Arc<Mutex<Box<dyn RpcSaslSession>>>) {
         self.session = Some(session);
     }
 
@@ -552,10 +605,13 @@ impl SaslWriter {
 
         let header_buf = Self::create_request_header().encode_length_delimited_to_vec();
         let message_buf = message.encode_length_delimited_to_vec();
-        let size = u32::try_from(header_buf.len() + message_buf.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "SASL message is too large")
-        })?;
-
+        let size = header_buf
+            .len()
+            .checked_add(message_buf.len())
+            .and_then(|size| i32::try_from(size).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "SASL message is too large")
+            })?;
         self.stream.write_all(&size.to_be_bytes()).await?;
         self.stream.write_all(&header_buf).await?;
         self.stream.write_all(&message_buf).await?;
@@ -565,23 +621,22 @@ impl SaslWriter {
     }
 
     pub(crate) async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if let Some(session) = &self.session {
-            let mut rpc_sasl = RpcSaslProto {
-                state: SaslState::Wrap as i32,
-                ..Default::default()
-            };
-
-            let encoded = session
+        let Some(session) = self.session.clone() else {
+            return self.stream.write_all(buf).await;
+        };
+        // The RPC can span multiple envelopes, so each wrap need only encode a small chunk.
+        for chunk in buf.chunks(SASL_WRITE_CHUNK_SIZE) {
+            let token = session
                 .lock()
                 .unwrap()
-                .encode(buf)
+                .encode(chunk)
                 .map_err(|error| io::Error::other(error.to_string()))?;
-
-            rpc_sasl.token = Some(encoded);
-
-            self.send_sasl_message(&rpc_sasl).await?;
-        } else {
-            self.stream.write_all(buf).await?
+            self.send_sasl_message(&RpcSaslProto {
+                state: SaslState::Wrap as i32,
+                token: Some(token),
+                ..Default::default()
+            })
+            .await?;
         }
         Ok(())
     }
@@ -598,7 +653,7 @@ impl std::fmt::Debug for SaslWriter {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{MAX_SASL_RESPONSE_LENGTH, needs_sasl, select_method};
+    use super::{needs_sasl, select_method};
     use crate::config::Configuration;
     use crate::proto::common::rpc_sasl_proto::SaslAuth;
     use crate::security::user::Token;
@@ -610,10 +665,7 @@ mod tests {
         client_auth: Option<std::sync::Arc<crate::security::ClientAuth>>,
         token: Option<Token>,
         security_enabled: bool,
-    ) -> crate::Result<(
-        SaslAuth,
-        Option<Box<dyn crate::security::sasl::SaslSession>>,
-    )> {
+    ) -> crate::Result<(SaslAuth, Option<Box<dyn super::RpcSaslSession>>)> {
         select_method(
             auths,
             effective_user,
@@ -733,16 +785,15 @@ mod tests {
     }
 
     #[test]
-    fn response_length_is_bounded() {
-        assert_eq!(MAX_SASL_RESPONSE_LENGTH, 128 * 1024 * 1024);
-    }
-
-    #[test]
     fn protections_come_from_hadoop_rpc_protection() {
         let default = Configuration::new(None, None).unwrap();
         assert_eq!(
             super::required_protections(&default).unwrap(),
-            vec![crate::security::RpcProtection::Authentication]
+            vec![
+                crate::security::RpcProtection::Authentication,
+                crate::security::RpcProtection::Integrity,
+                crate::security::RpcProtection::Privacy,
+            ]
         );
 
         let privacy = Configuration::new(
@@ -773,15 +824,79 @@ mod tests {
     }
 
     #[test]
-    fn kerberos_targets_the_configured_principal() {
+    fn simple_fallback_distinguishes_credentials_and_protection() {
+        use super::{RpcProtection, allows_simple};
+
+        let auth = &[RpcProtection::Authentication];
+        assert!(allows_simple(false, false, false, auth));
+        assert!(!allows_simple(false, true, true, auth));
+        assert!(!allows_simple(true, false, false, auth));
+        assert!(allows_simple(true, false, true, auth));
+        assert!(!allows_simple(true, false, true, &[RpcProtection::Privacy]));
+        assert!(!allows_simple(
+            false,
+            false,
+            false,
+            &[RpcProtection::Integrity]
+        ));
+    }
+
+    #[test]
+    fn large_frame_body_is_read_incrementally() {
+        let chunk_size = super::FRAME_READ_CHUNK_SIZE;
+        let mut bytes = bytes::BytesMut::new();
+        let length = 2 * chunk_size + 1;
         assert_eq!(
-            crate::security::server_principal("yarn/_HOST@EXAMPLE.COM", "RM1.example.com"),
-            "yarn/rm1.example.com@EXAMPLE.COM"
+            super::next_frame_chunk(&mut bytes, length).unwrap().len(),
+            chunk_size
         );
         assert_eq!(
-            crate::security::server_principal("nn/nn1@EXAMPLE.COM", "nn1"),
-            "nn/nn1@EXAMPLE.COM"
+            super::next_frame_chunk(&mut bytes, length).unwrap().len(),
+            chunk_size
         );
+        assert_eq!(
+            super::next_frame_chunk(&mut bytes, length).unwrap().len(),
+            1
+        );
+        assert!(super::next_frame_chunk(&mut bytes, length).is_none());
+    }
+
+    #[test]
+    fn handshake_and_rpc_frames_have_different_length_bounds() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener, net::TcpStream};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let (stream, _) = client.into_split();
+            let mut reader = super::SaslReader::new(stream);
+
+            server
+                .write_all(&(super::MAX_HANDSHAKE_LENGTH + 1).to_be_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                reader.read_response().await,
+                Err(crate::HadoopError::SASLError(_))
+            ));
+
+            let response_length = 128_i32 * 1024 * 1024 + 1;
+            server
+                .write_all(&response_length.to_be_bytes())
+                .await
+                .unwrap();
+            server.shutdown().await.unwrap();
+            let error = reader.read_rpc_frame().await.unwrap_err();
+            assert!(matches!(error, crate::HadoopError::IOError(error)
+                if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        });
     }
 
     #[test]
@@ -798,9 +913,8 @@ mod tests {
         )
         .err()
         .unwrap();
-        // Kerberos without a configured principal is not usable, so nothing else is offered
         assert!(
-            matches!(error, crate::HadoopError::NoSASLMechanism),
+            matches!(&error, crate::HadoopError::SASLError(message) if message.contains("expected Kerberos server principal")),
             "{error:?}"
         );
     }
