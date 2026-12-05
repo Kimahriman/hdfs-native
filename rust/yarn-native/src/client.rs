@@ -41,27 +41,19 @@ impl From<Handle> for IORuntime {
     }
 }
 
-impl IORuntime {
-    fn handle(&self) -> Handle {
-        match self {
-            Self::Runtime(runtime) => runtime.handle().clone(),
-            Self::Handle(handle) => handle.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum RuntimeHolder {
-    Custom(Arc<IORuntime>),
-    Default(Arc<DefaultRuntime>),
+    Owned(Arc<OwnedRuntime>),
+    Borrowed(Handle),
+    Default(Arc<OwnedRuntime>),
 }
 
-/// The runtime a client creates when it isn't built inside one. Dropping it shuts it down in the
-/// background, so the last client can be dropped from async code without panicking.
+/// A runtime owned by the client, possibly initialized on first use. Shut down in the background
+/// so the last client can be dropped from async code.
 #[derive(Debug, Default)]
-pub(crate) struct DefaultRuntime(OnceLock<Runtime>);
+pub(crate) struct OwnedRuntime(OnceLock<Runtime>);
 
-impl Drop for DefaultRuntime {
+impl Drop for OwnedRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.0.take() {
             runtime.shutdown_background();
@@ -86,17 +78,15 @@ impl RuntimeHolder {
         sleep_on(&self.get_handle(), duration).await;
     }
 
-    fn new(rt: Option<IORuntime>) -> Self {
-        if let Some(rt) = rt {
-            Self::Custom(Arc::new(rt))
-        } else {
-            Self::Default(Arc::new(DefaultRuntime::default()))
-        }
-    }
-
     pub(crate) fn get_handle(&self) -> Handle {
         match self {
-            Self::Custom(rt) => rt.handle().clone(),
+            Self::Owned(rt) => {
+                rt.0.get()
+                    .expect("owned runtime is initialized")
+                    .handle()
+                    .clone()
+            }
+            Self::Borrowed(handle) => handle.clone(),
             Self::Default(rt) => match Handle::try_current() {
                 Ok(handle) => handle,
                 Err(_) => {
@@ -109,12 +99,29 @@ impl RuntimeHolder {
     }
 }
 
+impl Default for RuntimeHolder {
+    fn default() -> Self {
+        Self::Default(Arc::default())
+    }
+}
+
+impl From<IORuntime> for RuntimeHolder {
+    fn from(runtime: IORuntime) -> Self {
+        match runtime {
+            IORuntime::Runtime(runtime) => {
+                Self::Owned(Arc::new(OwnedRuntime(OnceLock::from(runtime))))
+            }
+            IORuntime::Handle(handle) => Self::Borrowed(handle),
+        }
+    }
+}
+
 /// Settings shared by the client builders.
 #[derive(Default)]
 pub(crate) struct ClientOptions {
     pub(crate) config: Option<HashMap<String, String>>,
     pub(crate) config_dir: Option<String>,
-    pub(crate) runtime: Option<IORuntime>,
+    pub(crate) runtime: RuntimeHolder,
     pub(crate) user: Option<String>,
     pub(crate) kerberos_principal: Option<String>,
     pub(crate) kerberos_keytab: Option<String>,
@@ -151,7 +158,7 @@ impl ClientOptions {
 
         Ok(ClientContext {
             config: Arc::new(config),
-            rt_holder: RuntimeHolder::new(self.runtime),
+            rt_holder: self.runtime,
             user: self.user,
             auth,
         })
@@ -184,7 +191,7 @@ macro_rules! client_options_methods {
         /// Use a dedicated tokio runtime for spawned tasks and IO operations. Can either take ownership of a whole [Runtime](tokio::runtime::Runtime)
         /// or take a [Handle](tokio::runtime::Handle) to an externally owned runtime.
         pub fn with_io_runtime(mut self, runtime: impl Into<$crate::client::IORuntime>) -> Self {
-            self.options.runtime = Some(runtime.into());
+            self.options.runtime = $crate::client::RuntimeHolder::from(runtime.into());
             self
         }
 
@@ -730,6 +737,60 @@ fn token_proto(token: &Token) -> crate::proto::common::TokenProto {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn dropping_client_with_owned_runtime_inside_tokio() {
+        let clients = std::thread::spawn(|| {
+            [
+                YarnClientBuilder::new().build().unwrap(),
+                YarnClientBuilder::new()
+                    .with_io_runtime(Runtime::new().unwrap())
+                    .build()
+                    .unwrap(),
+            ]
+        })
+        .join()
+        .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move { drop(clients) });
+    }
+
+    #[test]
+    fn dropping_client_leaves_borrowed_runtime_running() {
+        let runtime = Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = YarnClientBuilder::new()
+                .with_io_runtime(runtime.handle().clone())
+                .build()
+                .unwrap();
+            drop(client);
+            assert_eq!(runtime.spawn(async { 42 }).await.unwrap(), 42);
+        });
+    }
+
+    #[test]
+    fn failed_build_shuts_down_owned_runtime_inside_tokio() {
+        let builder = std::thread::spawn(|| {
+            YarnClientBuilder::new()
+                .with_io_runtime(Runtime::new().unwrap())
+                .with_kerberos_keytab("unused.keytab")
+        })
+        .join()
+        .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(matches!(
+                    builder.build_async().await,
+                    Err(YarnError::InvalidArgument(_))
+                ));
+            });
+    }
 
     #[test]
     fn test_builder_reads_rm_addresses() {
