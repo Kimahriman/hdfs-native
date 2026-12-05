@@ -103,27 +103,22 @@ impl RpcAlignmentContext for () {
     }
 }
 
-/// Service-specific settings used to establish a Hadoop RPC connection.
+/// Service-specific settings for [`RpcConnection::connect`], including token lookup and the
+/// Kerberos server identity.
 ///
 /// ```
-/// use hadoop_native::rpc::RpcConnectionOptions;
-/// let _ = RpcConnectionOptions {
+/// use hadoop_native::rpc::RpcConnectionSettings;
+/// let _ = RpcConnectionSettings {
 ///     protocol: "org.apache.hadoop.example.Protocol",
 ///     token_kind: "EXAMPLE_TOKEN",
 ///     token_service: "localhost:9000",
 ///     effective_user: None,
 ///     auth: None,
+///     token_service_aliases: &[],
+///     token: None,
+///     server_principal: None,
 /// };
 /// ```
-pub struct RpcConnectionOptions<'a> {
-    pub protocol: &'a str,
-    pub token_kind: &'a str,
-    pub token_service: &'a str,
-    pub effective_user: Option<String>,
-    pub auth: Option<Arc<crate::security::ClientAuth>>,
-}
-
-/// Connection settings with explicit control over token lookup and the Kerberos server identity.
 pub struct RpcConnectionSettings<'a> {
     pub protocol: &'a str,
     pub token_kind: &'a str,
@@ -138,21 +133,6 @@ pub struct RpcConnectionSettings<'a> {
     pub token: Option<Token>,
     /// The Kerberos identity the server must prove it holds. Required for Kerberos authentication.
     pub server_principal: Option<KerberosServerPrincipal>,
-}
-
-impl<'a> From<RpcConnectionOptions<'a>> for RpcConnectionSettings<'a> {
-    fn from(options: RpcConnectionOptions<'a>) -> Self {
-        Self {
-            protocol: options.protocol,
-            token_kind: options.token_kind,
-            token_service: options.token_service,
-            effective_user: options.effective_user,
-            auth: options.auth,
-            token_service_aliases: &[],
-            token: None,
-            server_principal: None,
-        }
-    }
 }
 
 /// A failed RPC, including whether the server exception concerns a different call.
@@ -266,15 +246,14 @@ impl Drop for PendingRpcCall {
 }
 
 impl<C: RpcAlignmentContext> RpcConnection<C> {
-    /// Connects using [`RpcConnectionOptions`] or [`RpcConnectionSettings`].
-    pub async fn connect<'a>(
+    /// Connects using the supplied service and authentication settings.
+    pub async fn connect(
         url: &str,
-        options: impl Into<RpcConnectionSettings<'a>>,
+        options: RpcConnectionSettings<'_>,
         alignment_context: Option<Arc<Mutex<C>>>,
         config: &Configuration,
         handle: &Handle,
     ) -> Result<Self> {
-        let options = options.into();
         let client_id = Uuid::new_v4().to_bytes_le().to_vec();
         let next_call_id = AtomicI32::new(0);
         let call_map = Arc::new(Mutex::new(CallMap::Open(HashMap::new())));
@@ -801,8 +780,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        PendingRpcCall, RpcCallError, RpcConnection, RpcConnectionOptions, RpcConnectionSettings,
-        connect_with_timeout,
+        PendingRpcCall, RpcCallError, RpcConnection, RpcConnectionSettings, connect_with_timeout,
     };
     use crate::config::Configuration;
     use crate::security::user::UserInfo;
@@ -938,12 +916,15 @@ mod tests {
         )
         .unwrap();
 
-        let options = RpcConnectionOptions {
+        let options = RpcConnectionSettings {
             protocol: "org.apache.hadoop.example.Protocol",
             token_kind: "EXAMPLE_TOKEN",
             token_service: "example",
             effective_user: None,
             auth: None,
+            token_service_aliases: &[],
+            token: None,
+            server_principal: None,
         };
 
         let error = runtime
@@ -1067,12 +1048,15 @@ mod tests {
                 let _ = socket.read_to_end(&mut rest).await;
             });
 
-            let options = RpcConnectionOptions {
+            let options = RpcConnectionSettings {
                 protocol: "org.apache.hadoop.example.Protocol",
                 token_kind: "EXAMPLE_TOKEN",
                 token_service: "example",
                 effective_user: None,
                 auth: None,
+                token_service_aliases: &[],
+                token: None,
+                server_principal: None,
             };
             let connection =
                 RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
@@ -1394,12 +1378,15 @@ mod tests {
                 let _ = socket.read_to_end(&mut rest).await;
             });
 
-            let options = RpcConnectionOptions {
+            let options = RpcConnectionSettings {
                 protocol: "org.apache.hadoop.example.Protocol",
                 token_kind: "EXAMPLE_TOKEN",
                 token_service: "example",
                 effective_user: None,
                 auth: None,
+                token_service_aliases: &[],
+                token: None,
+                server_principal: None,
             };
             let connection =
                 RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
@@ -1477,12 +1464,15 @@ mod tests {
                 let _ = socket.read_to_end(&mut rest).await;
             });
 
-            let options = RpcConnectionOptions {
+            let options = RpcConnectionSettings {
                 protocol: "org.apache.hadoop.example.Protocol",
                 token_kind: "EXAMPLE_TOKEN",
                 token_service: "example",
                 effective_user: None,
                 auth: None,
+                token_service_aliases: &[],
+                token: None,
+                server_principal: None,
             };
             let connection =
                 RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
@@ -1546,12 +1536,15 @@ mod tests {
                 let _ = socket.read_to_end(&mut rest).await;
             });
 
-            let options = RpcConnectionOptions {
+            let options = RpcConnectionSettings {
                 protocol: "org.apache.hadoop.example.Protocol",
                 token_kind: "EXAMPLE_TOKEN",
                 token_service: "example",
                 effective_user: None,
                 auth: None,
+                token_service_aliases: &[],
+                token: None,
+                server_principal: None,
             };
             let connection =
                 RpcConnection::<()>::connect(&url, options, None, &config, runtime.handle())
