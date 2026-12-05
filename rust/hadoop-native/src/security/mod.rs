@@ -1,9 +1,25 @@
 mod digest;
 pub mod gssapi;
+mod principal;
 pub mod sasl;
 pub mod user;
 
 pub use digest::DigestSaslSession;
+pub(crate) use principal::KerberosEndpoint;
+pub use principal::KerberosServerPrincipal;
+
+/// The protection a SASL connection gives its RPCs, from weakest to strongest. Hadoop configures
+/// the levels a client accepts with `hadoop.rpc.protection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum RpcProtection {
+    /// The peers are authenticated, and messages are not protected
+    Authentication,
+    /// Messages are signed, so tampering is detected
+    Integrity,
+    /// Messages are encrypted as well as signed
+    Privacy,
+}
 
 use std::sync::Arc;
 

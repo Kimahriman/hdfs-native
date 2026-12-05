@@ -124,6 +124,9 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `fs.defaultFS` - Client::default() support
 - `fs.permissions.umask-mode` - Umask that `mkdirs` and `create` apply to new directories and files, in octal or symbolic form. Defaults to `022`. The deprecated `dfs.umaskmode` is used when it is not set
 - `hadoop.security.authentication` - Enables Kerberos
+- `dfs.namenode.kerberos.principal` - Expected NameNode principal. For `_HOST`, the client prefers the connected endpoint’s canonical hostname when reverse and forward DNS agree, then tries the configured DNS name.
+- `dfs.namenode.kerberos.principal.pattern` - Hadoop glob applied to the advertised Kerberos principal when the expected NameNode principal is omitted. Defaults to `*`, as in Hadoop. An empty value disables the pattern fallback. Credential delegation is disabled when using a pattern.
+- `hadoop.rpc.protection` - Comma-separated RPC protection levels (`authentication`, `integrity`, `privacy`) the client accepts. If omitted, the client accepts the strongest level offered by the server. An explicit integrity or privacy requirement takes precedence over SIMPLE fallback.
 - `dfs.ha.namenodes` - name service support
 - `dfs.namenode.rpc-address.*` - name service support
 - `dfs.user.home.dir.prefix` - Home directory prefix for HDFS paths
@@ -165,6 +168,8 @@ The Rust implementation is split into three crates:
 - `rust/yarn-native` contains YARN configuration, ResourceManager RPC proxying,
   and YARN protocol definitions.
 
+For Kerberos authentication to a YARN ResourceManager, configure `yarn.resourcemanager.principal`. This accepts a full principal or a principal with `_HOST` in its hostname component.
+
 ## Object store implementation
 
 An object_store implementation for HDFS is provided in the [hdfs-native-object-store](https://github.com/datafusion-contrib/hdfs-native-object-store) crate.
@@ -178,8 +183,8 @@ cargo test -p hdfs-native --features integration-test
 ```
 
 YARN integration tests use a separate Java `MiniYARNCluster` harness under
-`rust/yarn-native/miniyarn/`. They require Java and Maven, but do not need the
-Hadoop command-line binaries:
+`rust/yarn-native/miniyarn/`. They require Java and Maven. The Kerberos case
+starts a local KDC and uses the native GSSAPI library.
 
 ```bash
 cargo test -p yarn-native --features integration-test --test miniyarn

@@ -81,10 +81,11 @@ use once_cell::sync::Lazy;
 use rand::RngExt;
 use regex::Regex;
 
+use super::RpcProtection;
 use crate::{HadoopError as HdfsError, Result};
 
 use super::{
-    sasl::SaslSession,
+    sasl::{RpcSaslSession, SaslSession},
     user::{Token, UserInfo},
 };
 
@@ -146,12 +147,24 @@ impl Qop {
     }
 }
 
-fn choose_qop(options: Vec<Qop>) -> Result<Qop> {
+impl From<Qop> for RpcProtection {
+    fn from(qop: Qop) -> Self {
+        match qop {
+            Qop::Auth => Self::Authentication,
+            Qop::AuthInt => Self::Integrity,
+            Qop::AuthConf => Self::Privacy,
+        }
+    }
+}
+
+/// The strongest QOP the server offers that the client's configured protections allow.
+fn choose_qop(options: Vec<Qop>, allowed: &[RpcProtection]) -> Result<Qop> {
     options
         .into_iter()
+        .filter(|qop| allowed.contains(&RpcProtection::from(*qop)))
         .max_by(|x, y| x.cmp(y))
         .ok_or(HdfsError::SASLError(
-            "No valid QOP found for negotiation".to_string(),
+            "No QOP offered by the server matches hadoop.rpc.protection".to_string(),
         ))
 }
 
@@ -426,6 +439,8 @@ pub struct DigestSaslSession {
     service: String,
     hostname: String,
     state: DigestState,
+    /// The protections the client accepts
+    protections: Vec<RpcProtection>,
 }
 
 impl DigestSaslSession {
@@ -436,7 +451,18 @@ impl DigestSaslSession {
             service,
             hostname,
             state: DigestState::Pending,
+            protections: vec![
+                RpcProtection::Authentication,
+                RpcProtection::Integrity,
+                RpcProtection::Privacy,
+            ],
         }
+    }
+
+    /// Restricts the QOP to the protections the client accepts.
+    pub(crate) fn with_protections(mut self, protections: Vec<RpcProtection>) -> Self {
+        self.protections = protections;
+        self
     }
 
     /// Create a DIGEST-MD5 session from already encoded credentials.
@@ -447,6 +473,11 @@ impl DigestSaslSession {
             service,
             hostname,
             state: DigestState::Pending,
+            protections: vec![
+                RpcProtection::Authentication,
+                RpcProtection::Integrity,
+                RpcProtection::Privacy,
+            ],
         }
     }
 
@@ -539,6 +570,12 @@ impl DigestSaslSession {
     }
 }
 
+impl RpcSaslSession for DigestSaslSession {
+    fn is_complete(&self) -> bool {
+        matches!(self.state, DigestState::Completed(_))
+    }
+}
+
 impl SaslSession for DigestSaslSession {
     fn step(&mut self, token: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, DigestState::Errored) {
@@ -550,7 +587,7 @@ impl SaslSession for DigestSaslSession {
                     })?
                     .try_into()?;
 
-                let qop = choose_qop(challenge.qop)?;
+                let qop = choose_qop(challenge.qop, &self.protections)?;
                 let cipher = match (qop, &challenge.cipher) {
                     (Qop::AuthConf, Some(cipher)) => Some(choose_cipher(cipher)?),
                     (Qop::AuthConf, None) => {
@@ -682,11 +719,16 @@ mod test {
         user::Token,
     };
 
-    use super::DigestSaslSession;
+    use super::{DigestSaslSession, RpcProtection};
 
     fn session(state: DigestState) -> DigestSaslSession {
         DigestSaslSession {
             state,
+            protections: vec![
+                RpcProtection::Authentication,
+                RpcProtection::Integrity,
+                RpcProtection::Privacy,
+            ],
             ..DigestSaslSession::new(
                 "hdfs".to_string(),
                 "0".to_string(),
