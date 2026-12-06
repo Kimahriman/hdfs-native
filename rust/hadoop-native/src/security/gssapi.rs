@@ -796,17 +796,31 @@ impl GssapiSession {
         })
     }
 
-    pub(crate) fn canonical_principal(principal: &str) -> crate::Result<String> {
-        let principal = GssName::with_principal(principal)
-            .and_then(|name| name.canonicalize_kerberos())
-            .and_then(|name| name.display_name())
-            .map_err(|error| {
-                HdfsError::SASLError(format!("Invalid advertised Kerberos principal: {error}"))
-            })?;
-        if principal
-            .rsplit_once('@')
-            .is_none_or(|(_, realm)| realm.is_empty())
-        {
+    pub(crate) fn canonical_principal(service: &str, host: &str) -> crate::Result<String> {
+        let canonicalize = |name: crate::Result<GssName>| {
+            name.and_then(|name| name.canonicalize_kerberos())
+                .and_then(|name| name.display_name())
+                .map_err(|error| {
+                    HdfsError::SASLError(format!("Invalid advertised Kerberos principal: {error}"))
+                })
+        };
+        let has_realm = |principal: &str| {
+            principal
+                .rsplit_once('@')
+                .is_some_and(|(_, realm)| !realm.is_empty())
+        };
+
+        // Host-based import honors Kerberos host-to-realm mappings. Some GSSAPI libraries return
+        // an empty referral realm for unmapped hosts, so preserve the default realm in that case.
+        if !host.contains('@') {
+            let principal = canonicalize(GssName::with_target(&format!("{service}@{host}")))?;
+            if has_realm(&principal) {
+                return Ok(principal);
+            }
+        }
+
+        let principal = canonicalize(GssName::with_principal(&format!("{service}/{host}")))?;
+        if !has_realm(&principal) {
             return Err(HdfsError::SASLError(
                 "Cannot determine the realm of the advertised Kerberos principal".into(),
             ));
@@ -986,6 +1000,75 @@ impl SaslSession for GssapiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn namenode_pattern_uses_the_host_realm() {
+        use crate::security::{KerberosEndpoint, KerberosServerPrincipal};
+
+        // Isolate KRB5_CONFIG from the other tests and from the system Kerberos configuration.
+        const CHILD: &str = "HADOOP_NATIVE_TEST_HOST_REALM_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let resolve = |policy, hostname| {
+                KerberosEndpoint {
+                    principal: policy,
+                    address: "127.0.0.1:8020".into(),
+                    peer: std::net::Ipv4Addr::LOCALHOST.into(),
+                }
+                .resolve("hdfs", hostname)
+                .unwrap()
+            };
+            let pattern = KerberosServerPrincipal::Pattern("hdfs/*@SERVICE.EXAMPLE".into());
+            assert_eq!(
+                resolve(pattern, "nn.example.test"),
+                "hdfs/nn.example.test@SERVICE.EXAMPLE"
+            );
+            let wildcard = KerberosServerPrincipal::Pattern("*".into());
+            assert_eq!(
+                resolve(wildcard, "nn.other.test"),
+                "hdfs/nn.other.test@CLIENT.EXAMPLE"
+            );
+            let exact = "hdfs/nn.example.test@PINNED.EXAMPLE";
+            assert_eq!(
+                resolve(
+                    KerberosServerPrincipal::Configured(exact.into()),
+                    "nn.example.test"
+                ),
+                exact
+            );
+            return;
+        }
+
+        if libgssapi().is_err() {
+            return;
+        }
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "[libdefaults]\n\
+             default_realm = CLIENT.EXAMPLE\n\
+             dns_canonicalize_hostname = false\n\
+             dns_lookup_realm = false\n\
+             [domain_realm]\n\
+             .example.test = SERVICE.EXAMPLE\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "security::gssapi::tests::namenode_pattern_uses_the_host_realm",
+            ])
+            .env(CHILD, "1")
+            .env("KRB5_CONFIG", config.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn kerberos_rpc_does_not_request_credential_forwarding() {

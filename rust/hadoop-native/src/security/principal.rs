@@ -34,7 +34,7 @@ impl KerberosEndpoint {
                         "The server did not advertise a Kerberos service and hostname".into(),
                     ));
                 }
-                let principal = GssapiSession::canonical_principal(&format!("{service}/{host}"))?;
+                let principal = GssapiSession::canonical_principal(service, host)?;
                 check_pattern(pattern, &principal)?;
                 Ok(principal)
             }
