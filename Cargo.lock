@@ -973,6 +973,7 @@ dependencies = [
  "prost-build",
  "protobuf-src",
  "rand",
+ "regex",
  "reqwest",
  "roxmltree",
  "serde",
