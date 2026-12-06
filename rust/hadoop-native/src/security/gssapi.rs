@@ -488,28 +488,15 @@ unsafe impl Send for GssClientCtx {}
 unsafe impl Sync for GssClientCtx {}
 
 impl GssClientCtx {
-    fn with_credential(target: GssName, credential: Option<GssCred>, delegate: bool) -> Self {
-        let mut ctx = Self::with_mech_and_credential(target, GssMech::Krb5, credential);
-        if !delegate {
-            ctx.flags &= !(bindings::GSS_C_DELEG_FLAG | bindings::GSS_C_DELEG_POLICY_FLAG);
-        }
-        ctx
-    }
-
     fn with_mech_and_credential(
         target: GssName,
         mech: GssMech,
         credential: Option<GssCred>,
     ) -> Self {
-        // Hadoop IPC SASL uses GSSAPI/Kerberos and historically requests credential
-        // delegation. SPNEGO over HTTP (KMS) does not need delegation, and the
-        // delegated TGT bloats the SPNEGO token to the point where it can exceed
-        // a server's default `maxHttpHeaderSize` (Tomcat defaults to 8 KiB) under
-        // Active Directory PAC payloads. Use a leaner flag set for SPNEGO.
+        // Hadoop's default GSSAPI SASL configuration does not request credential forwarding.
         let flags = match mech {
             GssMech::Krb5 => {
-                bindings::GSS_C_DELEG_FLAG
-                    | bindings::GSS_C_MUTUAL_FLAG
+                bindings::GSS_C_MUTUAL_FLAG
                     | bindings::GSS_C_REPLAY_FLAG
                     | bindings::GSS_C_SEQUENCE_FLAG
                     | bindings::GSS_C_CONF_FLAG
@@ -517,7 +504,6 @@ impl GssClientCtx {
                     | bindings::GSS_C_ANON_FLAG
                     | bindings::GSS_C_PROT_READY_FLAG
                     | bindings::GSS_C_TRANS_FLAG
-                    | bindings::GSS_C_DELEG_POLICY_FLAG
             }
             GssMech::Spnego => {
                 bindings::GSS_C_MUTUAL_FLAG
@@ -791,7 +777,6 @@ impl GssapiSession {
         effective_user: Option<String>,
         auth: Option<std::sync::Arc<ClientAuth>>,
         protections: Vec<RpcProtection>,
-        delegate: bool,
     ) -> crate::Result<Self> {
         // The expected principal is a full Kerberos name.
         let target = GssName::with_principal(target)?;
@@ -799,8 +784,11 @@ impl GssapiSession {
             Some(credentials) => Some(GssCred::acquire(credentials)?),
             None => None,
         };
-        let state =
-            GssapiState::Pending(GssClientCtx::with_credential(target, credential, delegate));
+        let state = GssapiState::Pending(GssClientCtx::with_mech_and_credential(
+            target,
+            GssMech::Krb5,
+            credential,
+        ));
         Ok(Self {
             protections,
             state,
@@ -998,6 +986,13 @@ impl SaslSession for GssapiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kerberos_rpc_does_not_request_credential_forwarding() {
+        let context = GssClientCtx::with_mech_and_credential(GssName::new(), GssMech::Krb5, None);
+        let forwarding = bindings::GSS_C_DELEG_FLAG | bindings::GSS_C_DELEG_POLICY_FLAG;
+        assert_eq!(context.flags & forwarding, 0);
+    }
 
     #[test]
     fn gss_major_status_debug_decodes_routine_error_as_a_value() {

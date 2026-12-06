@@ -11,7 +11,7 @@ pub enum KerberosServerPrincipal {
     /// An exact principal or one with `_HOST` as its hostname component.
     Configured(String),
     /// Authenticate the server as its advertised Kerberos principal if it matches this Hadoop
-    /// glob pattern. Credential delegation is disabled for this policy.
+    /// glob pattern.
     Pattern(String),
 }
 
@@ -23,12 +23,10 @@ pub(crate) struct KerberosEndpoint {
 }
 
 impl KerberosEndpoint {
-    pub(crate) fn resolve(&self, service: &str, host: &str) -> Result<(String, bool)> {
+    pub(crate) fn resolve(&self, service: &str, host: &str) -> Result<String> {
         match &self.principal {
             KerberosServerPrincipal::Configured(principal) => {
-                let principal =
-                    expand_host(principal, || canonical_host(&self.address, self.peer))?;
-                Ok((principal, true))
+                expand_host(principal, || canonical_host(&self.address, self.peer))
             }
             KerberosServerPrincipal::Pattern(pattern) => {
                 if service.is_empty() || host.is_empty() {
@@ -38,7 +36,7 @@ impl KerberosEndpoint {
                 }
                 let principal = GssapiSession::canonical_principal(&format!("{service}/{host}"))?;
                 check_pattern(pattern, &principal)?;
-                Ok((principal, false))
+                Ok(principal)
             }
         }
     }

@@ -58,6 +58,9 @@ methods:
 - `with_kerberos_cache(cache)` — use a credential cache such as
   `FILE:/run/krb5/client.ccache`.
 
+Kerberos RPCs authenticate to the NameNode or ResourceManager without forwarding
+the client's GSSAPI credentials.
+
 For example:
 
 ```rust,no_run
@@ -124,7 +127,7 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `fs.defaultFS` - Client::default() support
 - `hadoop.security.authentication` - Enables Kerberos
 - `dfs.namenode.kerberos.principal` - Expected NameNode principal. For `_HOST`, the client prefers the connected endpoint’s canonical hostname when reverse and forward DNS agree, then tries the configured DNS name.
-- `dfs.namenode.kerberos.principal.pattern` - Hadoop glob applied to the advertised Kerberos principal when the expected NameNode principal is omitted. Defaults to `*`, as in Hadoop. An empty value disables the pattern fallback. Credential delegation is disabled when using a pattern.
+- `dfs.namenode.kerberos.principal.pattern` - Hadoop glob applied to the advertised Kerberos principal when the expected NameNode principal is omitted. Defaults to `*`, as in Hadoop. An empty value disables the pattern fallback.
 - `hadoop.rpc.protection` - Comma-separated RPC protection levels (`authentication`, `integrity`, `privacy`) the client accepts. If omitted, the client accepts the strongest level offered by the server. An explicit integrity or privacy requirement takes precedence over SIMPLE fallback.
 - `dfs.ha.namenodes` - name service support
 - `dfs.namenode.rpc-address.*` - name service support

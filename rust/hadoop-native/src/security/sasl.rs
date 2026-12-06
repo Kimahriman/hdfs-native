@@ -397,14 +397,13 @@ fn select_method(
     // Without Hadoop security the client has no Kerberos credentials to offer
     if let (true, Some(endpoint)) = (security_enabled, kerberos_endpoint) {
         for auth in offered(AuthMethod::Kerberos) {
-            let (target, delegate) = endpoint.resolve(auth.protocol(), auth.server_id())?;
+            let target = endpoint.resolve(auth.protocol(), auth.server_id())?;
             // Without a usable Kerberos credential, another offer may still work
             match GssapiSession::new(
                 &target,
                 effective_user.clone(),
                 client_auth.clone(),
                 protections.to_vec(),
-                delegate,
             ) {
                 Ok(session) => return Ok((auth.clone(), Some(Box::new(session)))),
                 Err(error) => log::debug!("Kerberos is not usable here: {error:?}"),
