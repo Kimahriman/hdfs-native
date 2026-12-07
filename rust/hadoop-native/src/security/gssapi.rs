@@ -670,10 +670,32 @@ impl Drop for GssClientCtx {
 }
 
 #[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SecurityLayer {
     None = 1,
     Integrity = 2,
     Confidentiality = 4,
+}
+
+impl From<RpcProtection> for SecurityLayer {
+    fn from(protection: RpcProtection) -> Self {
+        match protection {
+            RpcProtection::Authentication => Self::None,
+            RpcProtection::Integrity => Self::Integrity,
+            RpcProtection::Privacy => Self::Confidentiality,
+        }
+    }
+}
+
+impl SecurityLayer {
+    fn select(offered: u8, preferences: &[RpcProtection]) -> crate::Result<Self> {
+        preferences
+            .iter()
+            .copied()
+            .map(Self::from)
+            .find(|&layer| offered & layer as u8 != 0)
+            .ok_or_else(|| HdfsError::SASLError("No supported security layer found".into()))
+    }
 }
 
 fn check_gss_ok(major: u32, minor: u32) -> crate::Result<()> {
@@ -797,35 +819,17 @@ impl GssapiSession {
     }
 
     pub(crate) fn canonical_principal(service: &str, host: &str) -> crate::Result<String> {
-        let canonicalize = |name: crate::Result<GssName>| {
+        resolve_advertised_principal(service, host, |import| {
+            let name = match import {
+                PrincipalImport::HostBased(name) => GssName::with_target(name),
+                PrincipalImport::KerberosPrincipal(name) => GssName::with_principal(name),
+            };
             name.and_then(|name| name.canonicalize_kerberos())
                 .and_then(|name| name.display_name())
                 .map_err(|error| {
                     HdfsError::SASLError(format!("Invalid advertised Kerberos principal: {error}"))
                 })
-        };
-        let has_realm = |principal: &str| {
-            principal
-                .rsplit_once('@')
-                .is_some_and(|(_, realm)| !realm.is_empty())
-        };
-
-        // Host-based import honors Kerberos host-to-realm mappings. Some GSSAPI libraries return
-        // an empty referral realm for unmapped hosts, so preserve the default realm in that case.
-        if !host.contains('@') {
-            let principal = canonicalize(GssName::with_target(&format!("{service}@{host}")))?;
-            if has_realm(&principal) {
-                return Ok(principal);
-            }
-        }
-
-        let principal = canonicalize(GssName::with_principal(&format!("{service}/{host}")))?;
-        if !has_realm(&principal) {
-            return Err(HdfsError::SASLError(
-                "Cannot determine the realm of the advertised Kerberos principal".into(),
-            ));
-        }
-        Ok(principal)
+        })
     }
 
     pub(crate) fn get_default_principal() -> crate::Result<String> {
@@ -833,6 +837,43 @@ impl GssapiSession {
         let name = cred.name()?;
         name.display_name()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrincipalImport<'a> {
+    HostBased(&'a str),
+    KerberosPrincipal(&'a str),
+}
+
+fn resolve_advertised_principal(
+    service: &str,
+    host: &str,
+    mut canonicalize: impl FnMut(PrincipalImport<'_>) -> crate::Result<String>,
+) -> crate::Result<String> {
+    let has_realm = |principal: &str| {
+        principal
+            .rsplit_once('@')
+            .is_some_and(|(_, realm)| !realm.is_empty())
+    };
+
+    // Host-based import honors Kerberos host-to-realm mappings. Some GSSAPI libraries return
+    // an empty referral realm for unmapped hosts, so preserve the default realm in that case.
+    if !host.contains('@') {
+        let principal = canonicalize(PrincipalImport::HostBased(&format!("{service}@{host}")))?;
+        if has_realm(&principal) {
+            return Ok(principal);
+        }
+    }
+
+    let principal = canonicalize(PrincipalImport::KerberosPrincipal(&format!(
+        "{service}/{host}"
+    )))?;
+    if !has_realm(&principal) {
+        return Err(HdfsError::SASLError(
+            "Cannot determine the realm of the advertised Kerberos principal".into(),
+        ));
+    }
+    Ok(principal)
 }
 
 /// SPNEGO/Kerberos session for HTTP `Authorization: Negotiate` flows.
@@ -915,33 +956,18 @@ impl SaslSession for GssapiSession {
                     return Err(HdfsError::SASLError("Bad final token".to_string()));
                 }
 
-                let supported_sec = unwrapped[0];
-
-                // The strongest layer the server supports that the client's protections allow
-                let allows = |protection: RpcProtection| self.protections.contains(&protection);
-                let (response, wrap) = if supported_sec & SecurityLayer::Confidentiality as u8 > 0
-                    && allows(RpcProtection::Privacy)
-                {
-                    (
-                        [SecurityLayer::Confidentiality as u8, 0xFF, 0xFF, 0xFF],
-                        Some(true),
-                    )
-                } else if supported_sec & SecurityLayer::Integrity as u8 > 0
-                    && allows(RpcProtection::Integrity)
-                {
-                    (
-                        [SecurityLayer::Integrity as u8, 0xFF, 0xFF, 0xFF],
-                        Some(false),
-                    )
-                } else if supported_sec & SecurityLayer::None as u8 > 0
-                    && allows(RpcProtection::Authentication)
-                {
-                    ([SecurityLayer::None as u8, 0x00, 0x00, 0x00], None)
-                } else {
-                    return Err(HdfsError::SASLError(
-                        "No supported security layer found".to_string(),
-                    ));
+                let layer = SecurityLayer::select(unwrapped[0], &self.protections)?;
+                let (max_buffer_byte, wrap) = match layer {
+                    SecurityLayer::None => (0, None),
+                    SecurityLayer::Integrity => (0xFF, Some(false)),
+                    SecurityLayer::Confidentiality => (0xFF, Some(true)),
                 };
+                let response = [
+                    layer as u8,
+                    max_buffer_byte,
+                    max_buffer_byte,
+                    max_buffer_byte,
+                ];
 
                 let principal = ctx.source_name()?.display_name()?;
 
@@ -1001,72 +1027,68 @@ impl SaslSession for GssapiSession {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn namenode_pattern_uses_the_host_realm() {
-        use crate::security::{KerberosEndpoint, KerberosServerPrincipal};
-
-        // Isolate KRB5_CONFIG from the other tests and from the system Kerberos configuration.
-        const CHILD: &str = "HADOOP_NATIVE_TEST_HOST_REALM_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let resolve = |policy, hostname| {
-                KerberosEndpoint {
-                    principal: policy,
-                    address: "127.0.0.1:8020".into(),
-                    peer: std::net::Ipv4Addr::LOCALHOST.into(),
-                }
-                .resolve("hdfs", hostname)
-                .unwrap()
-            };
-            let pattern = KerberosServerPrincipal::Pattern("hdfs/*@SERVICE.EXAMPLE".into());
-            assert_eq!(
-                resolve(pattern, "nn.example.test"),
-                "hdfs/nn.example.test@SERVICE.EXAMPLE"
-            );
-            let wildcard = KerberosServerPrincipal::Pattern("*".into());
-            assert_eq!(
-                resolve(wildcard, "nn.other.test"),
-                "hdfs/nn.other.test@CLIENT.EXAMPLE"
-            );
-            let exact = "hdfs/nn.example.test@PINNED.EXAMPLE";
-            assert_eq!(
-                resolve(
-                    KerberosServerPrincipal::Configured(exact.into()),
-                    "nn.example.test"
-                ),
-                exact
-            );
-            return;
-        }
-
-        if libgssapi().is_err() {
-            return;
-        }
-        let config = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            config.path(),
-            "[libdefaults]\n\
-             default_realm = CLIENT.EXAMPLE\n\
-             dns_canonicalize_hostname = false\n\
-             dns_lookup_realm = false\n\
-             [domain_realm]\n\
-             .example.test = SERVICE.EXAMPLE\n",
-        )
+    fn advertised_principal_uses_the_host_realm_when_present() {
+        let principal = resolve_advertised_principal("hdfs", "nn.example.test", |import| {
+            assert_eq!(import, PrincipalImport::HostBased("hdfs@nn.example.test"));
+            Ok("hdfs/nn.example.test@SERVICE.EXAMPLE".into())
+        })
         .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "security::gssapi::tests::namenode_pattern_uses_the_host_realm",
-            ])
-            .env(CHILD, "1")
-            .env("KRB5_CONFIG", config.path())
-            .output()
+        assert_eq!(principal, "hdfs/nn.example.test@SERVICE.EXAMPLE");
+    }
+
+    #[test]
+    fn advertised_principal_falls_back_when_the_host_realm_is_empty() {
+        let mut imports = [
+            (
+                PrincipalImport::HostBased("hdfs@nn.example.test"),
+                "hdfs/nn.example.test@",
+            ),
+            (
+                PrincipalImport::KerberosPrincipal("hdfs/nn.example.test"),
+                "hdfs/nn.example.test@CLIENT.EXAMPLE",
+            ),
+        ]
+        .into_iter();
+        let principal = resolve_advertised_principal("hdfs", "nn.example.test", |import| {
+            let (expected, principal) = imports.next().unwrap();
+            assert_eq!(import, expected);
+            Ok(principal.into())
+        })
+        .unwrap();
+        assert_eq!(principal, "hdfs/nn.example.test@CLIENT.EXAMPLE");
+        assert!(imports.next().is_none());
+    }
+
+    #[test]
+    fn advertised_principal_preserves_an_explicit_realm() {
+        let principal =
+            resolve_advertised_principal("hdfs", "nn.example.test@ADVERTISED.EXAMPLE", |import| {
+                assert_eq!(
+                    import,
+                    PrincipalImport::KerberosPrincipal("hdfs/nn.example.test@ADVERTISED.EXAMPLE")
+                );
+                Ok("hdfs/nn.example.test@ADVERTISED.EXAMPLE".into())
+            })
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        assert_eq!(principal, "hdfs/nn.example.test@ADVERTISED.EXAMPLE");
+    }
+
+    #[test]
+    fn kerberos_protection_uses_the_first_supported_preference() {
+        let offered = SecurityLayer::Confidentiality as u8 | SecurityLayer::None as u8;
+        let preferences = [
+            RpcProtection::Integrity,
+            RpcProtection::Authentication,
+            RpcProtection::Privacy,
+        ];
+        assert_eq!(
+            SecurityLayer::select(offered, &preferences).unwrap(),
+            SecurityLayer::None
+        );
+        assert_eq!(
+            SecurityLayer::select(offered, &crate::security::DEFAULT_PROTECTIONS).unwrap(),
+            SecurityLayer::Confidentiality
         );
     }
 

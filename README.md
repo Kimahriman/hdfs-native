@@ -128,7 +128,7 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `hadoop.security.authentication` - Enables Kerberos
 - `dfs.namenode.kerberos.principal` - Expected NameNode principal. For `_HOST`, the client prefers the connected endpoint’s canonical hostname when reverse and forward DNS agree, then tries the configured DNS name.
 - `dfs.namenode.kerberos.principal.pattern` - Hadoop glob applied to the advertised Kerberos principal when the expected NameNode principal is omitted. Realm resolution honors Kerberos hostname mappings. Defaults to `*`, as in Hadoop. An empty value disables the pattern fallback.
-- `hadoop.rpc.protection` - Comma-separated RPC protection levels (`authentication`, `integrity`, `privacy`) the client accepts. If omitted, the client accepts the strongest level offered by the server. An explicit integrity or privacy requirement takes precedence over SIMPLE fallback.
+- `hadoop.rpc.protection` - Comma-separated RPC protection levels in preference order. The client uses the first configured level supported by the server. The default order is `privacy,integrity,authentication`. An explicit integrity or privacy requirement takes precedence over SIMPLE fallback.
 - `dfs.ha.namenodes` - name service support
 - `dfs.namenode.rpc-address.*` - name service support
 - `dfs.user.home.dir.prefix` - Home directory prefix for HDFS paths

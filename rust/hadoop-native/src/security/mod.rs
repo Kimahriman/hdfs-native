@@ -21,6 +21,12 @@ pub enum RpcProtection {
     Privacy,
 }
 
+const DEFAULT_PROTECTIONS: [RpcProtection; 3] = [
+    RpcProtection::Privacy,
+    RpcProtection::Integrity,
+    RpcProtection::Authentication,
+];
+
 use std::sync::Arc;
 
 use crate::Result;

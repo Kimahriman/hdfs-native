@@ -21,7 +21,7 @@ use crate::{HadoopError as HdfsError, Result};
 
 use super::gssapi::GssapiSession;
 use super::user::{Token, User, UserInfo};
-use super::{KerberosEndpoint, RpcProtection};
+use super::{DEFAULT_PROTECTIONS, KerberosEndpoint, RpcProtection};
 
 const SASL_CALL_ID: i32 = -33;
 const MAX_HANDSHAKE_LENGTH: i32 = 1024 * 1024;
@@ -269,15 +269,10 @@ fn simple_refused() -> HdfsError {
     )
 }
 
-/// Explicit protection settings are an allowlist. Without a setting, preserve the Rust client's
-/// behavior of accepting the strongest protection the peer offers.
+/// Protection levels in preference order. The default prefers the strongest offered protection.
 pub(crate) fn required_protections(config: &Configuration) -> Result<Vec<RpcProtection>> {
     let Some(value) = config.get("hadoop.rpc.protection") else {
-        return Ok(vec![
-            RpcProtection::Authentication,
-            RpcProtection::Integrity,
-            RpcProtection::Privacy,
-        ]);
+        return Ok(DEFAULT_PROTECTIONS.to_vec());
     };
     let mut protections = Vec::new();
     for item in value
@@ -639,10 +634,8 @@ impl std::fmt::Debug for SaslWriter {
 }
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use super::{needs_sasl, select_method};
-    use crate::config::Configuration;
+    use super::{DEFAULT_PROTECTIONS, RpcProtection, needs_sasl, select_method};
+    use crate::config::test_configuration;
     use crate::proto::common::rpc_sasl_proto::SaslAuth;
     use crate::security::user::Token;
 
@@ -661,11 +654,7 @@ mod tests {
             token,
             security_enabled,
             None,
-            &[
-                crate::security::RpcProtection::Authentication,
-                crate::security::RpcProtection::Integrity,
-                crate::security::RpcProtection::Privacy,
-            ],
+            &DEFAULT_PROTECTIONS,
         )
     }
 
@@ -690,15 +679,8 @@ mod tests {
 
     #[test]
     fn sasl_is_needed_when_security_is_enabled_or_a_token_is_present() {
-        let simple = Configuration::new(None, None).unwrap();
-        let kerberos = Configuration::new(
-            None,
-            Some(HashMap::from([(
-                "hadoop.security.authentication".to_owned(),
-                "kerberos".to_owned(),
-            )])),
-        )
-        .unwrap();
+        let simple = test_configuration(&[]);
+        let kerberos = test_configuration(&[("hadoop.security.authentication", "kerberos")]);
         let token = token();
 
         assert!(!needs_sasl(simple.security_enabled(), None));
@@ -774,46 +756,29 @@ mod tests {
 
     #[test]
     fn protections_come_from_hadoop_rpc_protection() {
-        let default = Configuration::new(None, None).unwrap();
+        let default = test_configuration(&[]);
         assert_eq!(
             super::required_protections(&default).unwrap(),
             vec![
-                crate::security::RpcProtection::Authentication,
-                crate::security::RpcProtection::Integrity,
-                crate::security::RpcProtection::Privacy,
+                RpcProtection::Privacy,
+                RpcProtection::Integrity,
+                RpcProtection::Authentication,
             ]
         );
 
-        let privacy = Configuration::new(
-            None,
-            Some(HashMap::from([(
-                "hadoop.rpc.protection".to_owned(),
-                "integrity, privacy".to_owned(),
-            )])),
-        )
-        .unwrap();
+        let privacy = test_configuration(&[("hadoop.rpc.protection", "integrity, privacy")]);
         assert_eq!(
             super::required_protections(&privacy).unwrap(),
-            vec![
-                crate::security::RpcProtection::Integrity,
-                crate::security::RpcProtection::Privacy
-            ]
+            vec![RpcProtection::Integrity, RpcProtection::Privacy]
         );
 
-        let invalid = Configuration::new(
-            None,
-            Some(HashMap::from([(
-                "hadoop.rpc.protection".to_owned(),
-                "secret".to_owned(),
-            )])),
-        )
-        .unwrap();
+        let invalid = test_configuration(&[("hadoop.rpc.protection", "secret")]);
         assert!(super::required_protections(&invalid).is_err());
     }
 
     #[test]
     fn simple_fallback_distinguishes_credentials_and_protection() {
-        use super::{RpcProtection, allows_simple};
+        use super::allows_simple;
 
         let auth = &[RpcProtection::Authentication];
         assert!(allows_simple(false, false, false, auth));

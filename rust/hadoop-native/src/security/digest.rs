@@ -29,7 +29,8 @@
 //!   hash from an earlier exchange can't be reused.
 //! - QOP (quality of protection): how messages are protected after authentication. `auth` adds no
 //!   protection, `auth-int` adds an HMAC to each message, and `auth-conf` also encrypts each
-//!   message. The client chooses the strongest QOP that the server offers.
+//!   message. The client uses its first preferred QOP supported by the server, with the strongest
+//!   QOP first by default.
 //! - cipher: only with `auth-conf`. The server offers ciphers, and the client chooses `3des`.
 //! - rspauth (response authentication): proves that the server knows the secret too.
 //!
@@ -81,7 +82,7 @@ use once_cell::sync::Lazy;
 use rand::RngExt;
 use regex::Regex;
 
-use super::RpcProtection;
+use super::{DEFAULT_PROTECTIONS, RpcProtection};
 use crate::{HadoopError as HdfsError, Result};
 
 use super::{
@@ -97,7 +98,7 @@ static CHALLENGE_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#",?([a-zA-Z0-9]+)=("([^"]+)"|([^,]+)),?"#).unwrap());
 static RESPONSE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new("rspauth=([a-f0-9]{32})").unwrap());
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
 enum Qop {
     Auth = 0,
@@ -147,22 +148,22 @@ impl Qop {
     }
 }
 
-impl From<Qop> for RpcProtection {
-    fn from(qop: Qop) -> Self {
-        match qop {
-            Qop::Auth => Self::Authentication,
-            Qop::AuthInt => Self::Integrity,
-            Qop::AuthConf => Self::Privacy,
+impl From<RpcProtection> for Qop {
+    fn from(protection: RpcProtection) -> Self {
+        match protection {
+            RpcProtection::Authentication => Self::Auth,
+            RpcProtection::Integrity => Self::AuthInt,
+            RpcProtection::Privacy => Self::AuthConf,
         }
     }
 }
 
-/// The strongest QOP the server offers that the client's configured protections allow.
-fn choose_qop(options: Vec<Qop>, allowed: &[RpcProtection]) -> Result<Qop> {
-    options
-        .into_iter()
-        .filter(|qop| allowed.contains(&RpcProtection::from(*qop)))
-        .max_by(|x, y| x.cmp(y))
+fn choose_qop(options: &[Qop], preferences: &[RpcProtection]) -> Result<Qop> {
+    preferences
+        .iter()
+        .copied()
+        .map(Qop::from)
+        .find(|option| options.contains(option))
         .ok_or(HdfsError::SASLError(
             "No QOP offered by the server matches hadoop.rpc.protection".to_string(),
         ))
@@ -451,15 +452,11 @@ impl DigestSaslSession {
             service,
             hostname,
             state: DigestState::Pending,
-            protections: vec![
-                RpcProtection::Authentication,
-                RpcProtection::Integrity,
-                RpcProtection::Privacy,
-            ],
+            protections: DEFAULT_PROTECTIONS.to_vec(),
         }
     }
 
-    /// Restricts the QOP to the protections the client accepts.
+    /// Sets the client's preferred protections, in order.
     pub(crate) fn with_protections(mut self, protections: Vec<RpcProtection>) -> Self {
         self.protections = protections;
         self
@@ -473,11 +470,7 @@ impl DigestSaslSession {
             service,
             hostname,
             state: DigestState::Pending,
-            protections: vec![
-                RpcProtection::Authentication,
-                RpcProtection::Integrity,
-                RpcProtection::Privacy,
-            ],
+            protections: DEFAULT_PROTECTIONS.to_vec(),
         }
     }
 
@@ -587,7 +580,7 @@ impl SaslSession for DigestSaslSession {
                     })?
                     .try_into()?;
 
-                let qop = choose_qop(challenge.qop, &self.protections)?;
+                let qop = choose_qop(&challenge.qop, &self.protections)?;
                 let cipher = match (qop, &challenge.cipher) {
                     (Qop::AuthConf, Some(cipher)) => Some(choose_cipher(cipher)?),
                     (Qop::AuthConf, None) => {
@@ -721,14 +714,22 @@ mod test {
 
     use super::{DigestSaslSession, RpcProtection};
 
+    #[test]
+    fn digest_protection_uses_the_first_supported_preference() {
+        use super::{Qop, choose_qop};
+
+        let offered = [Qop::AuthConf, Qop::AuthInt];
+        let preferences = [
+            RpcProtection::Authentication,
+            RpcProtection::Integrity,
+            RpcProtection::Privacy,
+        ];
+        assert_eq!(choose_qop(&offered, &preferences).unwrap(), Qop::AuthInt);
+    }
+
     fn session(state: DigestState) -> DigestSaslSession {
         DigestSaslSession {
             state,
-            protections: vec![
-                RpcProtection::Authentication,
-                RpcProtection::Integrity,
-                RpcProtection::Privacy,
-            ],
             ..DigestSaslSession::new(
                 "hdfs".to_string(),
                 "0".to_string(),
