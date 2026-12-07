@@ -277,6 +277,21 @@ impl EntityResolver {
 }
 
 #[cfg(test)]
+pub(crate) fn test_configuration(settings: &[(&str, &str)]) -> Configuration {
+    let conf_dir = tempfile::tempdir().unwrap();
+    Configuration::new(
+        Some(conf_dir.path().to_str().unwrap().to_owned()),
+        Some(
+            settings
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+        ),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::fs;

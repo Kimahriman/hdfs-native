@@ -782,7 +782,7 @@ mod tests {
     use super::{
         PendingRpcCall, RpcCallError, RpcConnection, RpcConnectionSettings, connect_with_timeout,
     };
-    use crate::config::Configuration;
+    use crate::config::test_configuration;
     use crate::security::user::UserInfo;
 
     /// Starts a server that accepts connections and reads from them, but never responds.
@@ -904,17 +904,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let config = Configuration::new(
-            None,
-            Some(HashMap::from([
-                (
-                    "hadoop.security.authentication".to_owned(),
-                    "kerberos".to_owned(),
-                ),
-                ("ipc.client.rpc-timeout.ms".to_owned(), "50".to_owned()),
-            ])),
-        )
-        .unwrap();
+        let config = test_configuration(&[
+            ("hadoop.security.authentication", "kerberos"),
+            ("ipc.client.rpc-timeout.ms", "50"),
+        ]);
 
         let options = RpcConnectionSettings {
             protocol: "org.apache.hadoop.example.Protocol",
@@ -957,14 +950,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(
-            None,
-            Some(HashMap::from([(
-                "ipc.client.rpc-timeout.ms".to_owned(),
-                "200".to_owned(),
-            )])),
-        )
-        .unwrap();
+        let config = test_configuration(&[
+            ("hadoop.security.authentication", "simple"),
+            ("ipc.client.rpc-timeout.ms", "200"),
+        ]);
 
         let header = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1014,7 +1003,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let error = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();
@@ -1125,7 +1114,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         runtime.block_on(async {
             let url = simple_only_server().await;
             let mut stream = tokio::net::TcpStream::connect(&url).await.unwrap();
@@ -1177,7 +1166,7 @@ mod tests {
 
         // A server that asks a client with a token for SIMPLE authentication is not one that
         // issued the token, so the client must not talk to it unauthenticated
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let error = runtime
             .block_on(async {
                 let url = simple_only_server().await;
@@ -1191,14 +1180,8 @@ mod tests {
         );
 
         // Fallback allowed in the configuration does not apply to a connection given a token
-        let fallback = Configuration::new(
-            None,
-            Some(HashMap::from([(
-                "ipc.client.fallback-to-simple-auth-allowed".to_owned(),
-                "true".to_owned(),
-            )])),
-        )
-        .unwrap();
+        let fallback =
+            test_configuration(&[("ipc.client.fallback-to-simple-auth-allowed", "true")]);
         // Not even when fallback is allowed: a token is only ever held by a service that issues
         // tokens, and those never accept SIMPLE
         let error = runtime
@@ -1309,7 +1292,7 @@ mod tests {
             )),
             server_principal: None,
         };
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let error = runtime
             .block_on(async {
                 let url = unauthenticated_digest_server().await;
@@ -1343,7 +1326,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let (first, second) = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();
@@ -1420,7 +1403,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let (first, second, third, later) = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();
@@ -1525,7 +1508,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let config = Configuration::new(None, None).unwrap();
+        let config = test_configuration(&[]);
         let error = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();

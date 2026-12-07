@@ -261,27 +261,27 @@ fn hostname_with_port(hostname: &str, port: u16) -> Result<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_configuration(settings: &[(&str, &str)]) -> Configuration {
+    let conf_dir = tempfile::tempdir().unwrap();
+    Configuration::new(
+        Some(conf_dir.path().to_str().unwrap().to_owned()),
+        Some(
+            settings
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+        ),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         CLIENT_FAILOVER_MAX_ATTEMPTS, CLIENT_FAILOVER_SLEEP_BASE_MS, CLIENT_FAILOVER_SLEEP_MAX_MS,
-        Configuration, RM_ADDRESS, RM_CONNECT_MAX_WAIT_MS, RM_CONNECT_RETRY_INTERVAL_MS,
-        RM_HA_ENABLED, RM_HA_IDS, RM_HOSTNAME, normalize_address,
+        RM_ADDRESS, RM_CONNECT_MAX_WAIT_MS, RM_CONNECT_RETRY_INTERVAL_MS, RM_HA_ENABLED, RM_HA_IDS,
+        RM_HOSTNAME, normalize_address, test_configuration as config,
     };
-
-    const TOKEN_SERVICE_USE_IP: &str = "hadoop.security.token.service.use_ip";
-
-    fn config(settings: &[(&str, &str)]) -> Configuration {
-        Configuration::new(
-            Some("/tmp/yarn-native-missing-conf".to_owned()),
-            Some(
-                settings
-                    .iter()
-                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                    .collect(),
-            ),
-        )
-        .unwrap()
-    }
 
     #[test]
     fn resource_manager_address_uses_default_and_configured_address() {
@@ -399,46 +399,6 @@ mod tests {
         assert_eq!(overrides.failover_max_attempts().unwrap(), 3);
         assert_eq!(overrides.failover_sleep_base_ms(), 25);
         assert_eq!(overrides.failover_sleep_max_ms(), 100);
-    }
-
-    #[test]
-    fn resource_manager_token_services_follow_hadoop_ip_setting() {
-        trait TokenServiceFor {
-            fn token_service_for(&self, addresses: &[String]) -> String;
-        }
-        impl TokenServiceFor for Configuration {
-            fn token_service_for(&self, addresses: &[String]) -> String {
-                addresses
-                    .iter()
-                    .map(|address| self.token_service(address))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            }
-        }
-
-        let addresses = vec!["127.0.0.1:8032".to_owned(), "127.0.0.2:8032".to_owned()];
-        assert_eq!(
-            config(&[]).token_service_for(&addresses),
-            "127.0.0.1:8032,127.0.0.2:8032"
-        );
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).token_service_for(&addresses),
-            "127.0.0.1:8032,127.0.0.2:8032"
-        );
-        let hostnames = vec!["rm1.example:8032".to_owned(), "rm2.example:8032".to_owned()];
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).token_service_for(&hostnames),
-            "rm1.example:8032,rm2.example:8032"
-        );
-        assert_eq!(
-            config(&[]).token_service_for(&["localhost:8032".to_owned()]),
-            "127.0.0.1:8032"
-        );
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")])
-                .token_service_for(&["localhost:8032".to_owned()]),
-            "localhost:8032"
-        );
     }
 
     #[test]

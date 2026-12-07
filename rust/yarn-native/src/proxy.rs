@@ -529,8 +529,8 @@ mod tests {
         is_safe_write_failover_error,
     };
     use crate::YarnError;
-    use crate::config::Configuration;
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use crate::config::test_configuration;
+    use std::{sync::Arc, time::Duration};
     use tokio::runtime::Handle;
 
     #[test]
@@ -624,19 +624,10 @@ mod tests {
             .unwrap();
 
         runtime.block_on(async {
-            let config = Arc::new(
-                Configuration::new(
-                    None,
-                    Some(HashMap::from([
-                        (
-                            "yarn.client.failover-max-attempts".to_owned(),
-                            "0".to_owned(),
-                        ),
-                        ("ipc.client.connect.timeout".to_owned(), "100".to_owned()),
-                    ])),
-                )
-                .unwrap(),
-            );
+            let config = Arc::new(test_configuration(&[
+                ("yarn.client.failover-max-attempts", "0"),
+                ("ipc.client.connect.timeout", "100"),
+            ]));
             let proxy = YarnProxy::with_addresses(
                 vec!["rm0:8032".to_owned(), "rm1:8032".to_owned()],
                 config,
@@ -652,8 +643,8 @@ mod tests {
         });
     }
 
-    fn proxy(addresses: &[&str], rpc_protocol: RpcProtocol) -> YarnProxy {
-        let config = Arc::new(Configuration::new(None, None).unwrap());
+    fn proxy(addresses: &[&str], settings: &[(&str, &str)]) -> YarnProxy {
+        let config = Arc::new(test_configuration(settings));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -663,7 +654,7 @@ mod tests {
                 .map(|address| (*address).to_owned())
                 .collect(),
             config,
-            rpc_protocol,
+            RpcProtocol::application_client_auto(),
             None,
             None,
             runtime.handle().clone(),
@@ -691,11 +682,35 @@ mod tests {
     }
 
     #[test]
-    fn endpoints_also_look_tokens_up_by_their_own_service() {
-        let proxy = proxy(
-            &["rm0:8032", "rm1:8032"],
-            RpcProtocol::application_client_auto(),
+    fn resource_manager_token_services_follow_hadoop_ip_setting() {
+        let ip_addresses = &["127.0.0.1:8032", "127.0.0.2:8032"];
+        let use_hostname = &[("hadoop.security.token.service.use_ip", "false")];
+        assert_eq!(
+            proxy(ip_addresses, &[]).token_service(),
+            "127.0.0.1:8032,127.0.0.2:8032"
         );
+        assert_eq!(
+            proxy(ip_addresses, use_hostname).token_service(),
+            "127.0.0.1:8032,127.0.0.2:8032"
+        );
+        assert_eq!(
+            proxy(&["rm1.example:8032", "rm2.example:8032"], use_hostname).token_service(),
+            "rm1.example:8032,rm2.example:8032"
+        );
+        assert_eq!(
+            proxy(&["localhost:8032"], &[]).token_service(),
+            "127.0.0.1:8032"
+        );
+        assert_eq!(
+            proxy(&["localhost:8032"], use_hostname).token_service(),
+            "localhost:8032"
+        );
+    }
+
+    #[test]
+    fn endpoints_also_look_tokens_up_by_their_own_service() {
+        let use_hostname = &[("hadoop.security.token.service.use_ip", "false")];
+        let proxy = proxy(&["rm0:8032", "rm1:8032"], use_hostname);
 
         let combined = &proxy.connections[0].rpc_protocol.token_service;
         assert!(combined.contains(','), "{combined}");
@@ -705,7 +720,7 @@ mod tests {
         }
 
         // A single endpoint's service is the protocol's service, so it needs no alias
-        let proxy = super::tests::proxy(&["rm0:8032"], RpcProtocol::application_client_auto());
+        let proxy = super::tests::proxy(&["rm0:8032"], use_hostname);
         assert!(proxy.connections[0].token_service_aliases.is_empty());
     }
 }

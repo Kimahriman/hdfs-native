@@ -738,12 +738,17 @@ fn token_proto(token: &Token) -> crate::proto::common::TokenProto {
 mod test {
     use super::*;
 
+    fn client_builder(conf_dir: &tempfile::TempDir) -> YarnClientBuilder {
+        YarnClientBuilder::new().with_config_dir(conf_dir.path().to_string_lossy())
+    }
+
     #[test]
     fn dropping_client_with_owned_runtime_inside_tokio() {
         let clients = std::thread::spawn(|| {
+            let conf_dir = tempfile::tempdir().unwrap();
             [
-                YarnClientBuilder::new().build().unwrap(),
-                YarnClientBuilder::new()
+                client_builder(&conf_dir).build().unwrap(),
+                client_builder(&conf_dir)
                     .with_io_runtime(Runtime::new().unwrap())
                     .build()
                     .unwrap(),
@@ -760,9 +765,10 @@ mod test {
 
     #[test]
     fn dropping_client_leaves_borrowed_runtime_running() {
+        let conf_dir = tempfile::tempdir().unwrap();
         let runtime = Runtime::new().unwrap();
         runtime.block_on(async {
-            let client = YarnClientBuilder::new()
+            let client = client_builder(&conf_dir)
                 .with_io_runtime(runtime.handle().clone())
                 .build()
                 .unwrap();
@@ -773,8 +779,10 @@ mod test {
 
     #[test]
     fn failed_build_shuts_down_owned_runtime_inside_tokio() {
-        let builder = std::thread::spawn(|| {
-            YarnClientBuilder::new()
+        let conf_dir = tempfile::tempdir().unwrap();
+        let builder = client_builder(&conf_dir);
+        let builder = std::thread::spawn(move || {
+            builder
                 .with_io_runtime(Runtime::new().unwrap())
                 .with_kerberos_keytab("unused.keytab")
         })
@@ -794,7 +802,8 @@ mod test {
 
     #[test]
     fn test_builder_reads_rm_addresses() {
-        let client = YarnClientBuilder::new()
+        let conf_dir = tempfile::tempdir().unwrap();
+        let client = client_builder(&conf_dir)
             .with_config([
                 ("yarn.resourcemanager.address", "127.0.0.1:18032"),
                 ("hadoop.security.token.service.use_ip", "false"),
@@ -803,7 +812,7 @@ mod test {
             .unwrap();
         assert_eq!(client.protocol.token_service(), "127.0.0.1:18032");
 
-        let invalid = YarnClientBuilder::new()
+        let invalid = client_builder(&conf_dir)
             .with_config([("yarn.resourcemanager.ha.enabled", "true")])
             .build();
         assert!(matches!(invalid, Err(YarnError::InvalidArgument(_))));
@@ -831,11 +840,12 @@ mod test {
 
     #[test]
     fn delegation_token_operations_reject_foreign_tokens() {
+        let conf_dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let client = YarnClientBuilder::new()
+        let client = client_builder(&conf_dir)
             .with_config([("yarn.resourcemanager.address", "127.0.0.1:18032")])
             .build()
             .unwrap();
