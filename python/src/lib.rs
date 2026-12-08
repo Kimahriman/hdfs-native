@@ -332,9 +332,11 @@ impl RawFileReader {
 #[derive(Clone)]
 /// Options controlling how a new HDFS file is created.
 struct PyWriteOptions {
-    /// Requested block size in bytes, or `None` for the configured default.
+    /// Requested block size in bytes, or `None` for `dfs.blocksize` from the client config,
+    /// else the NameNode's default.
     block_size: Option<u64>,
-    /// Requested replication factor, or `None` for the configured default.
+    /// Requested replication factor, or `None` for `dfs.replication` from the client config,
+    /// else the NameNode's default.
     replication: Option<u32>,
     /// Unix permission bits for the new file.
     permission: u32,

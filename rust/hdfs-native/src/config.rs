@@ -31,6 +31,10 @@ const VIEWFS_MOUNTTABLE_PREFIX: &str = "fs.viewfs.mounttable";
 const FS_PERMISSIONS_UMASK_MODE: &str = "fs.permissions.umask-mode";
 const DFS_UMASKMODE: &str = "dfs.umaskmode";
 const DEFAULT_UMASK: u32 = 0o022;
+const DFS_BLOCK_SIZE: &str = "dfs.blocksize";
+const DFS_BLOCK_SIZE_DEPRECATED: &str = "dfs.block.size";
+const DFS_REPLICATION: &str = "dfs.replication";
+const BINARY_PREFIXES: &str = "kmgtpe";
 
 #[cfg(feature = "kms")]
 pub(crate) const HADOOP_SECURITY_KEY_PROVIDER_PATH: &str = "hadoop.security.key.provider.path";
@@ -96,6 +100,35 @@ impl Configuration {
                 "Unable to parse configuration {FS_PERMISSIONS_UMASK_MODE} with value {value} as octal or symbolic umask"
             ))
         })
+    }
+
+    /// The block size for new files, read like Hadoop's `DfsClientConf`. `None` when the
+    /// config does not set it.
+    pub(crate) fn block_size(&self) -> Result<Option<u64>> {
+        [DFS_BLOCK_SIZE, DFS_BLOCK_SIZE_DEPRECATED]
+            .into_iter()
+            .find_map(|key| Some((key, self.get(key)?)))
+            .map(|(key, value)| {
+                parse_bytes(value).ok_or_else(|| {
+                    HdfsError::InvalidArgument(format!(
+                        "Unable to parse configuration {key} with value {value} as a size in bytes"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    /// The replication for new files. `None` when the config does not set it.
+    pub(crate) fn replication(&self) -> Result<Option<u32>> {
+        self.get(DFS_REPLICATION)
+            .map(|value| {
+                value.trim_ascii().parse().map_err(|_| {
+                    HdfsError::InvalidArgument(format!(
+                        "Unable to parse configuration {DFS_REPLICATION} with value {value} as an integer"
+                    ))
+                })
+            })
+            .transpose()
     }
 
     pub(crate) fn failover_max_attempts(&self) -> u32 {
@@ -256,6 +289,21 @@ fn parse_umask(value: &str) -> Option<u32> {
     Some(!(keep[0] << 6 | keep[1] << 3 | keep[2]) & 0o777)
 }
 
+/// Parses a size like Hadoop's `TraditionalBinaryPrefix.string2long`: an integer with an
+/// optional binary prefix `k`, `m`, `g`, `t`, `p` or `e` in either case, such as `128m`.
+fn parse_bytes(value: &str) -> Option<u64> {
+    let value = value.trim_ascii();
+    let prefix = value.chars().last()?;
+    let (number, power) = if prefix.is_ascii_digit() {
+        (value, 0)
+    } else {
+        let power = BINARY_PREFIXES.find(prefix.to_ascii_lowercase())? + 1;
+        (&value[..value.len() - prefix.len_utf8()], power)
+    };
+    let bytes = number.parse::<i64>().ok()?.checked_mul(1 << (10 * power))?;
+    u64::try_from(bytes).ok()
+}
+
 impl Deref for Configuration {
     type Target = HadoopConfiguration;
 
@@ -269,8 +317,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Configuration, DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_BEST_EFFORT_KEY, DFS_UMASKMODE,
-        FS_PERMISSIONS_UMASK_MODE, VIEWFS_MOUNTTABLE_PREFIX,
+        Configuration, DFS_BLOCK_SIZE, DFS_BLOCK_SIZE_DEPRECATED,
+        DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_BEST_EFFORT_KEY, DFS_REPLICATION,
+        DFS_UMASKMODE, FS_PERMISSIONS_UMASK_MODE, VIEWFS_MOUNTTABLE_PREFIX,
     };
 
     #[test]
@@ -347,5 +396,58 @@ mod tests {
         }
         assert_eq!(umask(DFS_UMASKMODE, "077"), Some(0o077));
         assert_eq!(umask("unrelated", "077"), Some(0o022));
+    }
+
+    #[test]
+    fn reads_block_size_and_replication_like_hadoop() {
+        let empty_conf_dir = tempfile::tempdir().unwrap();
+        let config = |key: &str, value: &str| {
+            Configuration::new(
+                Some(empty_conf_dir.path().to_str().unwrap().to_owned()),
+                Some(HashMap::from([(key.to_owned(), value.to_owned())])),
+            )
+            .unwrap()
+        };
+
+        // Expected values come from Hadoop 3.4.2 `DfsClientConf`. `None` marks a value that it rejects.
+        for (value, expected) in [
+            ("134217728", Some(134217728)),
+            (" 32m ", Some(32 << 20)),
+            ("32M", Some(32 << 20)),
+            ("1k", Some(1 << 10)),
+            ("2g", Some(2 << 30)),
+            ("1e", Some(1 << 60)),
+            ("+1024", Some(1024)),
+            ("8e", None),
+            ("9223372036854775808", None),
+            ("1.5m", None),
+            ("128 m", None),
+            ("10x", None),
+            ("m", None),
+            ("", None),
+            ("1\u{a0}", None),
+        ] {
+            assert_eq!(
+                config(DFS_BLOCK_SIZE, value).block_size().ok(),
+                expected.map(Some),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            config(DFS_BLOCK_SIZE_DEPRECATED, "64m").block_size().ok(),
+            Some(Some(64 << 20))
+        );
+
+        for (value, expected) in [(" 2 ", Some(2)), ("+2", Some(2)), ("abc", None), ("", None)] {
+            assert_eq!(
+                config(DFS_REPLICATION, value).replication().ok(),
+                expected.map(Some),
+                "{value:?}"
+            );
+        }
+
+        let unset = config("unrelated", "1");
+        assert_eq!(unset.block_size().ok(), Some(None));
+        assert_eq!(unset.replication().ok(), Some(None));
     }
 }

@@ -30,9 +30,11 @@ const TRASH_DIR_PERMISSION: u32 = 0o700;
 
 #[derive(Clone)]
 pub struct WriteOptions {
-    /// Block size. Default is retrieved from the server.
+    /// Block size. `None` uses `dfs.blocksize` from the client config, as in the Java client,
+    /// or the NameNode's default when the config does not set it.
     pub block_size: Option<u64>,
-    /// Replication factor. Default is retrieved from the server.
+    /// Replication factor. `None` uses `dfs.replication` from the client config, as in the Java
+    /// client, or the NameNode's default when the config does not set it.
     pub replication: Option<u32>,
     /// Unix file permission before the client umask (`fs.permissions.umask-mode`) is applied.
     /// Defaults to 0o666, as in the Java client, so the default umask `022` gives 0o644
@@ -437,6 +439,8 @@ pub struct Client {
     mount_table: Arc<MountTable>,
     config: Arc<Configuration>,
     umask: u32,
+    block_size: Option<u64>,
+    replication: Option<u32>,
     // Store the runtime used for spawning all internal tasks. If we are not created
     // inside a tokio runtime, we will create our own to use.
     rt_holder: RuntimeHolder,
@@ -485,6 +489,8 @@ impl Client {
         };
 
         let umask = config.umask()?;
+        let block_size = config.block_size()?;
+        let replication = config.replication()?;
         let config = Arc::new(config);
 
         let rt_holder = RuntimeHolder::new(rt);
@@ -552,6 +558,8 @@ impl Client {
             mount_table: Arc::new(mount_table),
             config,
             umask,
+            block_size,
+            replication,
             rt_holder,
             #[cfg(feature = "kms")]
             kms_client,
@@ -890,8 +898,8 @@ impl Client {
                 self.umask,
                 write_options.overwrite,
                 write_options.create_parent,
-                write_options.replication,
-                write_options.block_size,
+                write_options.replication.or(self.replication),
+                write_options.block_size.or(self.block_size),
             )
             .await?;
 
@@ -1488,7 +1496,7 @@ impl Client {
 
 impl Default for Client {
     /// Creates a new HDFS Client based on the fs.defaultFS setting. Panics if the config files fail to load,
-    /// no defaultFS is defined, or the defaultFS is invalid.
+    /// no defaultFS is defined, or a setting such as the defaultFS is invalid.
     fn default() -> Self {
         ClientBuilder::new()
             .build()
