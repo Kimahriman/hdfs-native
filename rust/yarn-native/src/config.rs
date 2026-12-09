@@ -33,14 +33,6 @@ const DEFAULT_RM_CONNECT_RETRY_INTERVAL_MS: u64 = 30 * 1_000;
 pub struct Configuration(HadoopConfiguration);
 
 impl Configuration {
-    /// Load Hadoop XML configuration and apply explicit overrides.
-    pub fn new(
-        conf_dir: Option<String>,
-        conf_map: Option<HashMap<String, String>>,
-    ) -> Result<Self> {
-        Ok(Self(HadoopConfiguration::new(conf_dir, conf_map)?))
-    }
-
     /// Asynchronously load Hadoop XML configuration and apply explicit overrides.
     pub async fn new_async(
         conf_dir: Option<String>,
@@ -263,7 +255,7 @@ fn hostname_with_port(hostname: &str, port: u16) -> Result<String> {
 #[cfg(test)]
 pub(crate) fn test_configuration(settings: &[(&str, &str)]) -> Configuration {
     let conf_dir = tempfile::tempdir().unwrap();
-    Configuration::new(
+    let configuration = HadoopConfiguration::new(
         Some(conf_dir.path().to_str().unwrap().to_owned()),
         Some(
             settings
@@ -272,7 +264,8 @@ pub(crate) fn test_configuration(settings: &[(&str, &str)]) -> Configuration {
                 .collect(),
         ),
     )
-    .unwrap()
+    .unwrap();
+    Configuration(configuration)
 }
 
 #[cfg(test)]

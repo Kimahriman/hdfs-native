@@ -18,11 +18,12 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// A client with `config`, isolated from the machine's Hadoop configuration files.
-fn client(config: HashMap<String, String>, conf_dir: &tempfile::TempDir) -> YarnClient {
+async fn client(config: HashMap<String, String>, conf_dir: &tempfile::TempDir) -> YarnClient {
     YarnClientBuilder::new()
         .with_config_dir(conf_dir.path().to_string_lossy())
         .with_config(config)
         .build()
+        .await
         .expect("failed to build YarnClient")
 }
 
@@ -44,7 +45,7 @@ fn cluster_information() {
     runtime().block_on(async {
         let cluster = MiniYarn::new().expect("failed to start MiniYARNCluster");
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client(cluster.client_config(), &conf_dir);
+        let client = client(cluster.client_config(), &conf_dir).await;
 
         let metrics = client.get_cluster_metrics().await.unwrap();
         assert_eq!(metrics.num_node_managers, 1);
@@ -80,7 +81,7 @@ fn kerberos_resource_manager() {
                 ])
                 .with_kerberos_principal(&principal)
                 .with_kerberos_keytab(keytab.to_string_lossy())
-                .build_async()
+                .build()
                 .await
                 .unwrap();
             assert_eq!(
@@ -118,7 +119,7 @@ fn application_lifecycle() {
     runtime().block_on(async {
         let cluster = MiniYarn::new().expect("failed to start MiniYARNCluster");
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client(cluster.client_config(), &conf_dir);
+        let client = client(cluster.client_config(), &conf_dir).await;
 
         let application_id = submit_unmanaged(&client, "lifecycle").await;
         let report = client.get_application_report(application_id).await.unwrap();
@@ -162,7 +163,7 @@ fn unknown_application_is_a_typed_error() {
     runtime().block_on(async {
         let cluster = MiniYarn::new().expect("failed to start MiniYARNCluster");
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client(cluster.client_config(), &conf_dir);
+        let client = client(cluster.client_config(), &conf_dir).await;
 
         let error = client
             .get_application_report(ApplicationId::new(1, 999_999))
@@ -198,7 +199,7 @@ fn client_fails_over_past_an_unreachable_resource_manager() {
                 cluster.resource_manager_address().to_owned(),
             ),
         ]);
-        let client = client(config, &conf_dir);
+        let client = client(config, &conf_dir).await;
 
         let metrics = client.get_cluster_metrics().await.unwrap();
         assert_eq!(metrics.num_node_managers, 1);
@@ -211,7 +212,7 @@ fn applications_survive_a_resource_manager_restart() {
         let mut cluster = MiniYarn::with_features(&[YarnFeatures::Recovery])
             .expect("failed to start MiniYARNCluster");
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client(cluster.client_config(), &conf_dir);
+        let client = client(cluster.client_config(), &conf_dir).await;
 
         let application_id = submit_unmanaged(&client, "restart").await;
 
@@ -233,7 +234,7 @@ fn applications_survive_a_resource_manager_failover() {
             MiniYarn::with_features(&[YarnFeatures::HA]).expect("failed to start MiniYARNCluster");
         assert_eq!(cluster.resource_manager_addresses().len(), 2);
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client(cluster.client_config(), &conf_dir);
+        let client = client(cluster.client_config(), &conf_dir).await;
 
         let application_id = submit_unmanaged(&client, "failover").await;
 

@@ -9,12 +9,15 @@
 //! Create a client to the ResourceManager in the default configs
 //! ```rust,no_run
 //! use yarn_native::YarnClientBuilder;
-//! let client = YarnClientBuilder::new().build().unwrap();
+//! # async fn example() {
+//! let client = YarnClientBuilder::new().build().await.unwrap();
+//! # }
 //! ```
 //!
 //! Create a client for ResourceManager HA
 //! ```rust,no_run
 //! use yarn_native::YarnClientBuilder;
+//! # async fn example() {
 //! let client = YarnClientBuilder::new()
 //!     .with_config(vec![
 //!         ("yarn.resourcemanager.ha.enabled", "true"),
@@ -23,7 +26,9 @@
 //!         ("yarn.resourcemanager.hostname.rm2", "rm-2"),
 //!     ])
 //!     .build()
+//!     .await
 //!     .unwrap();
+//! # }
 //! ```
 pub mod client;
 pub(crate) mod config;

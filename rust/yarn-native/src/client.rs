@@ -138,12 +138,7 @@ pub(crate) struct ClientContext {
 }
 
 impl ClientOptions {
-    pub(crate) fn build_context(mut self) -> Result<ClientContext> {
-        let config = Configuration::new(self.config_dir.take(), self.config.take())?;
-        self.build_context_with_config(config)
-    }
-
-    pub(crate) async fn build_context_async(mut self) -> Result<ClientContext> {
+    pub(crate) async fn build_context(mut self) -> Result<ClientContext> {
         let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
         self.build_context_with_config(config)
     }
@@ -234,16 +229,21 @@ macro_rules! client_options_methods {
 /// Create a client to the ResourceManager in the default configs
 /// ```rust,no_run
 /// # use yarn_native::YarnClientBuilder;
-/// let client = YarnClientBuilder::new().build().unwrap();
+/// # async fn example() {
+/// let client = YarnClientBuilder::new().build().await.unwrap();
+/// # }
 /// ```
 ///
 /// Create a client to a specific ResourceManager
 /// ```rust,no_run
 /// # use yarn_native::YarnClientBuilder;
+/// # async fn example() {
 /// let client = YarnClientBuilder::new()
 ///     .with_config(vec![("yarn.resourcemanager.address", "rm.example.com:8032")])
 ///     .build()
+///     .await
 ///     .unwrap();
+/// # }
 /// ```
 #[derive(Default)]
 #[non_exhaustive]
@@ -259,18 +259,10 @@ impl YarnClientBuilder {
 
     client_options_methods!();
 
-    /// Synchronously create the [YarnClient] instance from the provided settings.
-    ///
-    /// Use [`Self::build_async`] from async code when Hadoop XML config files may be loaded from
-    /// disk.
-    pub fn build(self) -> Result<YarnClient> {
-        YarnClient::build(self.options.build_context()?)
-    }
-
-    /// Asynchronously create a [YarnClient] instance, loading XML config files without blocking a
-    /// Tokio worker thread.
-    pub async fn build_async(self) -> Result<YarnClient> {
-        let context = self.options.build_context_async().await?;
+    /// Create a [YarnClient] from within a Tokio runtime. Configuration loading and hostname
+    /// resolution run on the blocking pool.
+    pub async fn build(self) -> Result<YarnClient> {
+        let context = self.options.build_context().await?;
         // Building resolves the ResourceManagers' host names, which can block
         tokio::task::spawn_blocking(move || YarnClient::build(context))
             .await
@@ -326,8 +318,7 @@ impl From<&ApplicationFilter> for GetApplicationsRequestProto {
 pub struct YarnClient {
     protocol: Arc<ApplicationClientProtocol>,
     config: Arc<Configuration>,
-    // Store the runtime used for spawning all internal tasks. If we are not created
-    // inside a tokio runtime, we will create our own to use.
+    // Keep the runtime used by the client alive when the client owns it.
     rt_holder: RuntimeHolder,
 }
 
@@ -669,9 +660,7 @@ impl YarnClient {
             .await?;
         Ok(())
     }
-}
 
-impl YarnClient {
     /// Only a ResourceManager delegation token issued by this cluster's ResourceManagers is sent
     /// to them. Any other token's password would be disclosed to the wrong server.
     fn check_rm_token(&self, token: &Token) -> Result<()> {
@@ -744,23 +733,21 @@ mod test {
 
     #[test]
     fn dropping_client_with_owned_runtime_inside_tokio() {
-        let clients = std::thread::spawn(|| {
-            let conf_dir = tempfile::tempdir().unwrap();
-            [
-                client_builder(&conf_dir).build().unwrap(),
-                client_builder(&conf_dir)
-                    .with_io_runtime(Runtime::new().unwrap())
-                    .build()
-                    .unwrap(),
-            ]
-        })
-        .join()
-        .unwrap();
+        let owned_runtime = Runtime::new().unwrap();
+        let conf_dir = tempfile::tempdir().unwrap();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async move { drop(clients) });
+            .block_on(async {
+                let default = client_builder(&conf_dir).build().await.unwrap();
+                let owned = client_builder(&conf_dir)
+                    .with_io_runtime(owned_runtime)
+                    .build()
+                    .await
+                    .unwrap();
+                drop((default, owned));
+            });
     }
 
     #[test]
@@ -771,6 +758,7 @@ mod test {
             let client = client_builder(&conf_dir)
                 .with_io_runtime(runtime.handle().clone())
                 .build()
+                .await
                 .unwrap();
             drop(client);
             assert_eq!(runtime.spawn(async { 42 }).await.unwrap(), 42);
@@ -780,21 +768,16 @@ mod test {
     #[test]
     fn failed_build_shuts_down_owned_runtime_inside_tokio() {
         let conf_dir = tempfile::tempdir().unwrap();
-        let builder = client_builder(&conf_dir);
-        let builder = std::thread::spawn(move || {
-            builder
-                .with_io_runtime(Runtime::new().unwrap())
-                .with_kerberos_keytab("unused.keytab")
-        })
-        .join()
-        .unwrap();
+        let builder = client_builder(&conf_dir)
+            .with_io_runtime(Runtime::new().unwrap())
+            .with_kerberos_keytab("unused.keytab");
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
                 assert!(matches!(
-                    builder.build_async().await,
+                    builder.build().await,
                     Err(YarnError::InvalidArgument(_))
                 ));
             });
@@ -803,19 +786,27 @@ mod test {
     #[test]
     fn test_builder_reads_rm_addresses() {
         let conf_dir = tempfile::tempdir().unwrap();
-        let client = client_builder(&conf_dir)
-            .with_config([
-                ("yarn.resourcemanager.address", "127.0.0.1:18032"),
-                ("hadoop.security.token.service.use_ip", "false"),
-            ])
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
-            .unwrap();
-        assert_eq!(client.protocol.token_service(), "127.0.0.1:18032");
+            .unwrap()
+            .block_on(async {
+                let client = client_builder(&conf_dir)
+                    .with_config([
+                        ("yarn.resourcemanager.address", "127.0.0.1:18032"),
+                        ("hadoop.security.token.service.use_ip", "false"),
+                    ])
+                    .build()
+                    .await
+                    .unwrap();
+                assert_eq!(client.protocol.token_service(), "127.0.0.1:18032");
 
-        let invalid = client_builder(&conf_dir)
-            .with_config([("yarn.resourcemanager.ha.enabled", "true")])
-            .build();
-        assert!(matches!(invalid, Err(YarnError::InvalidArgument(_))));
+                let invalid = client_builder(&conf_dir)
+                    .with_config([("yarn.resourcemanager.ha.enabled", "true")])
+                    .build()
+                    .await;
+                assert!(matches!(invalid, Err(YarnError::InvalidArgument(_))));
+            });
     }
 
     #[test]
@@ -845,9 +836,12 @@ mod test {
             .enable_all()
             .build()
             .unwrap();
-        let client = client_builder(&conf_dir)
-            .with_config([("yarn.resourcemanager.address", "127.0.0.1:18032")])
-            .build()
+        let client = runtime
+            .block_on(
+                client_builder(&conf_dir)
+                    .with_config([("yarn.resourcemanager.address", "127.0.0.1:18032")])
+                    .build(),
+            )
             .unwrap();
 
         // An HDFS token is never sent to the ResourceManager
