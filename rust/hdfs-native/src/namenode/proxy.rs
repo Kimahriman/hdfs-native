@@ -206,9 +206,7 @@ impl ProxyConnection {
                     }
                 }
             };
-            let result = connection
-                .call_with_error_context(method_name, message)
-                .await;
+            let result = connection.call(method_name, message).await;
 
             #[cfg(feature = "integration-test")]
             let result = if result.is_ok()

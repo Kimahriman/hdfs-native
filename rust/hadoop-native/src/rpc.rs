@@ -482,18 +482,8 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
 
     /// Send an RPC and await its response, applying `ipc.client.rpc-timeout.ms`.
     /// A fatal server response closes the connection and delivers the same exception to pending
-    /// calls. Use [`Self::call_with_error_context`] when the exception's origin affects retries.
+    /// calls. The error indicates whether the exception belongs to an unrelated call.
     pub fn call(
-        &self,
-        method_name: &str,
-        message: &[u8],
-    ) -> impl Future<Output = Result<Bytes>> + Send + 'static {
-        let response = self.call_with_error_context(method_name, message);
-        async move { response.await.map_err(RpcCallError::into_error) }
-    }
-
-    /// Send an RPC and retain error context for callers making retry decisions.
-    pub fn call_with_error_context(
         &self,
         method_name: &str,
         message: &[u8],
@@ -1054,7 +1044,7 @@ mod tests {
             connection.call("method", &[]).await.err().unwrap()
         });
         assert!(
-            matches!(&error, crate::HadoopError::FatalRPCError(class, _) if class == "org.example.FatalException"),
+            matches!(&error, RpcCallError::Error(crate::HadoopError::FatalRPCError(class, _)) if class == "org.example.FatalException"),
             "{error:?}"
         );
     }
@@ -1383,7 +1373,7 @@ mod tests {
 
         for error in [first, second] {
             assert!(
-                matches!(&error, crate::HadoopError::FatalRPCError(class, _)
+                matches!(&error, RpcCallError::Error(crate::HadoopError::FatalRPCError(class, _))
                     if class == "org.apache.hadoop.security.AccessControlException"),
                 "{error:?}"
             );
@@ -1404,7 +1394,7 @@ mod tests {
             .build()
             .unwrap();
         let config = test_configuration(&[]);
-        let (first, second, third, later) = runtime.block_on(async {
+        let (first, second, later) = runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = listener.local_addr().unwrap().to_string();
             tokio::spawn(async move {
@@ -1423,7 +1413,6 @@ mod tests {
                 // Read the connection context and all calls before responding to the first.
                 let _ = read_message(&mut socket).await;
                 let call = read_message(&mut socket).await;
-                let _ = read_message(&mut socket).await;
                 let _ = read_message(&mut socket).await;
                 let request = RpcRequestHeaderProto::decode_length_delimited(&call[..]).unwrap();
                 let response = RpcResponseHeaderProto {
@@ -1463,38 +1452,31 @@ mod tests {
                     .unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 let second = tokio::spawn(connection.call("second", &[]));
-                let third = tokio::spawn(connection.call_with_error_context("third", &[]));
                 let first = connection.call("first", &[]).await;
                 assert!(!connection.is_alive());
                 let second = second.await.unwrap();
-                let third = third.await.unwrap();
                 let later = connection.call("later", &[]).await;
-                (first, second, third, later)
+                (first, second, later)
             })
             .await
             .expect("all calls should fail promptly after the fatal response")
         });
 
         assert!(
-            matches!(first, Err(crate::HadoopError::FatalRPCError(ref class, _))
-            if class == "org.apache.hadoop.ipc.RetriableException"),
+            matches!(first, Err(RpcCallError::Error(crate::HadoopError::FatalRPCError(ref class, ref message)))
+            if class == "org.apache.hadoop.ipc.RetriableException" && message == "try again"),
             "{first:?}"
         );
+        let second = second.unwrap_err();
+        assert!(second.can_retry_after_disconnect(true));
+        assert!(!second.can_retry_after_disconnect(false));
         assert!(
-            matches!(second, Err(crate::HadoopError::FatalRPCError(ref class, ref message))
+            matches!(second, RpcCallError::UnrelatedFatal(crate::HadoopError::FatalRPCError(ref class, ref message))
             if class == "org.apache.hadoop.ipc.RetriableException" && message == "try again"),
             "{second:?}"
         );
-        let third = third.unwrap_err();
-        assert!(third.can_retry_after_disconnect(true));
-        assert!(!third.can_retry_after_disconnect(false));
         assert!(
-            matches!(third, RpcCallError::UnrelatedFatal(crate::HadoopError::FatalRPCError(ref class, ref message))
-            if class == "org.apache.hadoop.ipc.RetriableException" && message == "try again"),
-            "{third:?}"
-        );
-        assert!(
-            matches!(later, Err(crate::HadoopError::IOError(ref error))
+            matches!(later, Err(RpcCallError::Error(crate::HadoopError::IOError(ref error)))
             if error.kind() == ErrorKind::NotConnected),
             "{later:?}"
         );
@@ -1547,7 +1529,7 @@ mod tests {
         });
 
         assert!(
-            matches!(&error, crate::HadoopError::IOError(e) if e.kind() == ErrorKind::ConnectionAborted),
+            matches!(&error, RpcCallError::Error(crate::HadoopError::IOError(e)) if e.kind() == ErrorKind::ConnectionAborted),
             "{error:?}"
         );
     }

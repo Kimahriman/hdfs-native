@@ -219,10 +219,7 @@ impl ProxyConnection {
                 }
             };
 
-            match connection
-                .call_with_error_context(method_name, message)
-                .await
-            {
+            match connection.call(method_name, message).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if attempt == 0 && error.can_retry_after_disconnect(!write) => {
                     warn!("Connection error on YARN RPC call, retrying: {error:?}");
