@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::default::Default;
 use std::fmt;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crc::{CRC_32_ISO_HDLC, Crc, Table};
@@ -11,7 +11,8 @@ use socket2::SockRef;
 use std::io::{ErrorKind, IoSlice};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::config::Configuration;
@@ -465,16 +466,40 @@ impl DatanodeWriter {
     }
 }
 
-type DatanodeConnectionCacheEntry = VecDeque<(Instant, DatanodeConnection)>;
-
 /// Idle DataNode read connections, keyed by DataNode address, kept for reuse by later reads.
 ///
 /// A connection keeps the data transfer session it was negotiated with, including SASL and the
 /// data encryption key. Each [`Client`](crate::Client) therefore owns its own cache, which its
 /// clones and mount links share, so clients never reuse each other's connections.
+///
+/// While the cache holds idle connections, one background task closes each connection when it
+/// expires, so expiry does not depend on later reads. The task runs on the runtime of the read
+/// that starts it.
 #[derive(Default)]
 pub(crate) struct DatanodeConnectionCache {
-    cache: Mutex<HashMap<String, DatanodeConnectionCacheEntry>>,
+    state: Mutex<IdleConnections>,
+    emptied: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct IdleConnections {
+    by_url: HashMap<String, VecDeque<(Instant, DatanodeConnection)>>,
+    expiry_task_running: bool,
+}
+
+impl IdleConnections {
+    fn remove_expired(&mut self, now: Instant) {
+        self.by_url.retain(|_, conns| {
+            conns.retain(|(expire_at, _)| *expire_at > now);
+            !conns.is_empty()
+        });
+    }
+}
+
+impl Drop for DatanodeConnectionCache {
+    fn drop(&mut self) {
+        self.emptied.notify_one();
+    }
 }
 
 impl fmt::Debug for DatanodeConnectionCache {
@@ -491,35 +516,110 @@ impl DatanodeConnectionCache {
         config: &Configuration,
     ) -> Option<DatanodeConnection> {
         let url = datanode_url(datanode_id, config);
-        let mut cache = self.cache.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state.by_url.is_empty() {
+            return None;
+        }
 
-        // Keep things simple and just expire cache entries when checking the cache. We could
-        // move this to its own task but that will add a little more complexity.
-        let now = Instant::now();
-        cache.retain(|_, conns| {
-            conns.retain(|(expire_at, _)| *expire_at > now);
-            !conns.is_empty()
-        });
-
-        cache
+        state.remove_expired(Instant::now());
+        let conn = state
+            .by_url
             .get_mut(&url)
             .and_then(|conns| conns.pop_front())
-            .map(|(_, conn)| conn)
+            .map(|(_, conn)| conn);
+        state.by_url.retain(|_, conns| !conns.is_empty());
+        if state.by_url.is_empty() {
+            self.emptied.notify_one();
+        }
+        conn
     }
 
-    pub(crate) fn release(&self, conn: DatanodeConnection) {
+    /// Returns `conn` to the cache, and starts the expiry task on `handle` if none is running.
+    pub(crate) fn release(self: &Arc<Self>, conn: DatanodeConnection, handle: &Handle) {
+        let mut state = self.state.lock().unwrap();
         let expire_at = Instant::now() + DATANODE_CACHE_EXPIRY;
-        let mut cache = self.cache.lock().unwrap();
-        cache
+        state
+            .by_url
             .entry(conn.url.clone())
             .or_default()
             .push_back((expire_at, conn));
+        if std::mem::replace(&mut state.expiry_task_running, true) {
+            return;
+        }
+        // A runtime that is shut down drops the task in `spawn`, and that drop takes the lock.
+        drop(state);
+        let mut task = ExpiryTask::new(self);
+        handle.spawn(async move { task.run().await });
+    }
+
+    /// Closes expired connections and returns when the next one expires. Returns `None`, and
+    /// marks the expiry task stopped, once no idle connections are left.
+    fn close_expired(&self) -> Option<Instant> {
+        let mut state = self.state.lock().unwrap();
+        state.remove_expired(Instant::now());
+        let next_expiry = state
+            .by_url
+            .values()
+            .flatten()
+            .map(|(expire_at, _)| *expire_at)
+            .min();
+        if next_expiry.is_none() {
+            state.expiry_task_running = false;
+        }
+        next_expiry
+    }
+}
+
+/// Closes a cache's idle connections as they expire, until the cache is empty or dropped.
+struct ExpiryTask {
+    cache: Weak<DatanodeConnectionCache>,
+    emptied: Arc<Notify>,
+    stopped: bool,
+}
+
+impl ExpiryTask {
+    fn new(cache: &Arc<DatanodeConnectionCache>) -> Self {
+        Self {
+            cache: Arc::downgrade(cache),
+            emptied: Arc::clone(&cache.emptied),
+            stopped: false,
+        }
+    }
+
+    async fn run(&mut self) {
+        loop {
+            let Some(next_expiry) = self.cache.upgrade().and_then(|cache| cache.close_expired())
+            else {
+                self.stopped = true;
+                return;
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(next_expiry) => {}
+                _ = self.emptied.notified() => {}
+            }
+        }
+    }
+}
+
+impl Drop for ExpiryTask {
+    /// Closes all idle connections if the task ends early, for example because its runtime shuts
+    /// down, since no task would expire them.
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        if let Some(cache) = self.cache.upgrade() {
+            let mut state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.by_url.clear();
+            state.expiry_task_running = false;
+        }
     }
 }
 
 #[cfg(test)]
 mod test {
     use std::io::ErrorKind;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use prost::Message;
@@ -527,13 +627,13 @@ mod test {
     use crate::{config::Configuration, proto::hdfs};
 
     use super::{
-        CRC32, DatanodeConnection, MAX_PACKET_HEADER_SIZE, Op, ReadPacket, WritePacket,
-        datanode_url,
+        CRC32, DATANODE_CACHE_EXPIRY, DatanodeConnection, DatanodeConnectionCache, ExpiryTask,
+        MAX_PACKET_HEADER_SIZE, Op, ReadPacket, WritePacket, datanode_url,
     };
     use crate::HdfsError;
     use crate::datanode::fake_datanode::{
-        encode_packet, fake_datanode, handshake_datanode, open_read, socket_timeout_config,
-        test_config,
+        Connections, connect, counting_datanode, encode_packet, fake_datanode, handshake_datanode,
+        open_read, socket_timeout_config, test_config,
     };
     use crate::proto::common::TokenProto;
     use bytes::{BufMut, Bytes, BytesMut};
@@ -789,5 +889,244 @@ mod test {
             panic!("expected handshake to stall");
         };
         assert!(e.to_string().starts_with("No data received"), "{e}");
+    }
+
+    /// Yields until `condition` holds, for up to 5 seconds, without advancing a paused clock.
+    async fn eventually(condition: impl Fn() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while !condition() {
+            if started.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        true
+    }
+
+    fn alive_tasks() -> usize {
+        Handle::current().metrics().num_alive_tasks()
+    }
+
+    /// Connects to `datanode` and waits until it has accepted the connection.
+    async fn connect_counted(
+        datanode: &hdfs::DatanodeIdProto,
+        connections: &Connections,
+        config: &Configuration,
+    ) -> DatanodeConnection {
+        let accepted = connections.accepted();
+        let conn = connect(datanode, config).await;
+        assert!(eventually(|| connections.accepted() > accepted).await);
+        conn
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_close_when_they_expire() {
+        let config = socket_timeout_config(0);
+        let (first_datanode, first_connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let (second_datanode, second_connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let (third_datanode, third_connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let first = connect_counted(&first_datanode, &first_connections, &config).await;
+        let second = connect_counted(&second_datanode, &second_connections, &config).await;
+        let third = connect_counted(&third_datanode, &third_connections, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        let step = DATANODE_CACHE_EXPIRY / 3;
+
+        cache.release(first, &Handle::current());
+        tokio::time::sleep(step).await;
+        cache.release(second, &Handle::current());
+        tokio::time::sleep(step).await;
+        cache.release(third, &Handle::current());
+        tokio::time::sleep(step + Duration::from_millis(1)).await;
+
+        assert!(
+            eventually(|| first_connections.open() == 0).await,
+            "first connection stayed open after it expired"
+        );
+        assert_eq!(second_connections.open(), 1);
+
+        tokio::time::sleep(step).await;
+
+        assert!(
+            eventually(|| second_connections.open() == 0).await,
+            "second connection stayed open after it expired"
+        );
+        assert_eq!(third_connections.open(), 1);
+
+        tokio::time::sleep(step).await;
+
+        assert!(
+            eventually(|| third_connections.open() == 0).await,
+            "third connection stayed open after it expired"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_task_runs_only_while_connections_are_idle() {
+        let config = socket_timeout_config(0);
+        let (datanode, connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let first = connect_counted(&datanode, &connections, &config).await;
+        let second = connect_counted(&datanode, &connections, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        let tasks_without_expiry = alive_tasks();
+
+        assert!(cache.get(&datanode, &config).is_none());
+        cache.release(first, &Handle::current());
+        cache.release(second, &Handle::current());
+        assert_eq!(alive_tasks(), tasks_without_expiry + 1);
+        // Let the expiry task start waiting for the next expiry.
+        tokio::task::yield_now().await;
+
+        let _first = cache.get(&datanode, &config).unwrap();
+        let _second = cache.get(&datanode, &config).unwrap();
+
+        assert!(
+            eventually(|| alive_tasks() == tasks_without_expiry).await,
+            "expiry task kept running after the cache emptied"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_returned_after_checkout_empties_cache_expires() {
+        let config = socket_timeout_config(0);
+        let (datanode, connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let first = connect_counted(&datanode, &connections, &config).await;
+        let second = connect_counted(&datanode, &connections, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+
+        cache.release(first, &Handle::current());
+        let _first = cache.get(&datanode, &config).unwrap();
+        cache.release(second, &Handle::current());
+        tokio::time::sleep(DATANODE_CACHE_EXPIRY + Duration::from_millis(1)).await;
+
+        assert!(
+            eventually(|| connections.open() == 1).await,
+            "connection returned after a checkout emptied the cache stayed open after it expired"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_returned_while_expiry_task_stops_gets_new_task() {
+        let config = socket_timeout_config(0);
+        let datanode = fake_datanode(vec![], Duration::ZERO).await;
+        let conn = connect(&datanode, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        cache.state.lock().unwrap().expiry_task_running = true;
+        let mut stopping_task = ExpiryTask::new(&cache);
+        let tasks_before_return = alive_tasks();
+
+        // The task finds the cache empty and stops, and is dropped only after the return.
+        tokio::time::timeout(Duration::from_millis(1), stopping_task.run())
+            .await
+            .expect("expiry task kept running with no idle connections");
+        cache.release(conn, &Handle::current());
+        drop(stopping_task);
+
+        assert_eq!(alive_tasks(), tasks_before_return + 1);
+        assert!(
+            cache.get(&datanode, &config).is_some(),
+            "stopped expiry task closed a connection returned after it stopped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_close_when_expiry_task_runtime_shuts_down() {
+        let config = socket_timeout_config(0);
+        let (datanode, connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let first = connect_counted(&datanode, &connections, &config).await;
+        let second = connect_counted(&datanode, &connections, &config).await;
+        let third = connect_counted(&datanode, &connections, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        let expiry_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        cache.release(first, expiry_runtime.handle());
+        cache.release(second, &Handle::current());
+        expiry_runtime.shutdown_background();
+
+        assert!(
+            eventually(|| connections.open() == 1).await,
+            "idle connections stayed open after the expiry task's runtime shut down"
+        );
+
+        cache.release(third, &Handle::current());
+        tokio::time::sleep(DATANODE_CACHE_EXPIRY + Duration::from_millis(1)).await;
+
+        assert!(
+            eventually(|| connections.open() == 0).await,
+            "connection returned after the expiry task's runtime shut down stayed open after it expired"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_returned_with_shut_down_runtime_closes() {
+        let config = socket_timeout_config(0);
+        let (datanode, connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let conn = connect_counted(&datanode, &connections, &config).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        let shut_down_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let shut_down_handle = shut_down_runtime.handle().clone();
+        shut_down_runtime.shutdown_background();
+
+        let (released, release_done) = std::sync::mpsc::channel();
+        let releasing_cache = Arc::clone(&cache);
+        std::thread::spawn(move || {
+            releasing_cache.release(conn, &shut_down_handle);
+            released.send(()).unwrap();
+        });
+
+        assert!(
+            release_done.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "returning a connection with a shut-down runtime deadlocked"
+        );
+        assert!(
+            eventually(|| connections.open() == 0).await,
+            "connection returned with a shut-down runtime stayed open"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_skips_expired_connections() {
+        let config = socket_timeout_config(0);
+        let datanode = fake_datanode(vec![], Duration::ZERO).await;
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        // Nothing drives this runtime, so the expiry task never runs.
+        let idle_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        cache.release(connect(&datanode, &config).await, idle_runtime.handle());
+        tokio::time::sleep(DATANODE_CACHE_EXPIRY).await;
+
+        assert!(cache.get(&datanode, &config).is_none());
+        idle_runtime.shutdown_background();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_cache_closes_idle_connections_and_ends_expiry_task() {
+        let config = socket_timeout_config(0);
+        let (datanode, connections) = counting_datanode(vec![], Duration::ZERO).await;
+        let tasks_without_connections = alive_tasks();
+        let cache = Arc::new(DatanodeConnectionCache::default());
+        let conn = connect_counted(&datanode, &connections, &config).await;
+        cache.release(conn, &Handle::current());
+        // Let the expiry task start waiting for the next expiry.
+        tokio::task::yield_now().await;
+
+        drop(cache);
+
+        assert!(
+            eventually(|| connections.open() == 0).await,
+            "dropped cache kept its idle connection open"
+        );
+        assert!(
+            eventually(|| alive_tasks() == tasks_without_connections).await,
+            "expiry task outlived its cache"
+        );
     }
 }

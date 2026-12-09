@@ -51,6 +51,7 @@ criterion = { version = "0.8", features = ["async_tokio", "async_futures"] }
 env_logger = { workspace = true }
 serial_test = "4"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 which = "8"
 indoc = "2"
 wiremock = "0.6"

@@ -335,7 +335,7 @@ impl ClientBuilder {
     }
 
     /// Use a dedicated tokio runtime for spawned tasks and IO operations. Can either take ownership of a whole [Runtime]
-    /// or take a [Handle] to an externally owned runtime.
+    /// or take a [Handle] to an externally owned runtime. The runtime needs the IO and time drivers enabled.
     pub fn with_io_runtime(mut self, runtime: impl Into<IORuntime>) -> Self {
         self.runtime = Some(runtime.into());
         self

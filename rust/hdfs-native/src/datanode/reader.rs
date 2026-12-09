@@ -361,7 +361,7 @@ impl ReplicatedBlockStream {
             return;
         };
         match listener.await.unwrap() {
-            Ok(conn) => self.datanode_connections.release(conn),
+            Ok(conn) => self.datanode_connections.release(conn, &self.handle),
             Err(e) => {
                 warn!(
                     "Failed to finish block {} after reading all data: {:?}",
@@ -914,7 +914,10 @@ mod test {
         let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
         let protocol = namenode_protocol(&url, &config);
         let datanode_connections = Arc::new(DatanodeConnectionCache::default());
-        datanode_connections.release(connect(&stalled, &socket_timeout_config(0)).await);
+        datanode_connections.release(
+            connect(&stalled, &socket_timeout_config(0)).await,
+            &Handle::current(),
+        );
         let block = located_block(vec![stalled, healthy]);
 
         let data = read_block_with(
@@ -953,7 +956,7 @@ mod test {
         let healthy = fake_datanode(block_packets(), Duration::from_millis(150)).await;
         let datanode_connections = Arc::new(DatanodeConnectionCache::default());
         for datanode in [&stalled, &healthy] {
-            datanode_connections.release(connect(datanode, &config).await);
+            datanode_connections.release(connect(datanode, &config).await, &Handle::current());
         }
 
         let protocol = namenode_protocol("hdfs://127.0.0.1:1", &config);
