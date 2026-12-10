@@ -9,9 +9,9 @@ use std::{ptr, slice};
 
 use crate::HadoopError as HdfsError;
 
-use super::ClientAuth;
-use super::sasl::SaslSession;
+use super::sasl::{RpcSaslSession, SaslSession};
 use super::user::User;
+use super::{ClientAuth, RpcProtection};
 
 mod bindings {
     #![allow(warnings)]
@@ -282,6 +282,18 @@ impl GssName {
         Ok(String::from_utf8_lossy(&display_name).to_string())
     }
 
+    fn canonicalize_kerberos(&self) -> crate::Result<Self> {
+        let mut minor = 0;
+        let mut canonical = Self::new();
+        let gss = libgssapi()?;
+        let major = unsafe {
+            let mechanism = *gss.gss_mech_krb5() as bindings::gss_OID;
+            gss.gss_canonicalize_name(&mut minor, self.name, mechanism, canonical.as_ptr())
+        };
+        check_gss_ok(major, minor)?;
+        Ok(canonical)
+    }
+
     fn as_ptr(&mut self) -> *mut bindings::gss_name_t {
         &mut self.name
     }
@@ -476,24 +488,15 @@ unsafe impl Send for GssClientCtx {}
 unsafe impl Sync for GssClientCtx {}
 
 impl GssClientCtx {
-    fn with_credential(target: GssName, credential: Option<GssCred>) -> Self {
-        Self::with_mech_and_credential(target, GssMech::Krb5, credential)
-    }
-
     fn with_mech_and_credential(
         target: GssName,
         mech: GssMech,
         credential: Option<GssCred>,
     ) -> Self {
-        // Hadoop IPC SASL uses GSSAPI/Kerberos and historically requests credential
-        // delegation. SPNEGO over HTTP (KMS) does not need delegation, and the
-        // delegated TGT bloats the SPNEGO token to the point where it can exceed
-        // a server's default `maxHttpHeaderSize` (Tomcat defaults to 8 KiB) under
-        // Active Directory PAC payloads. Use a leaner flag set for SPNEGO.
+        // Hadoop's default GSSAPI SASL configuration does not request credential forwarding.
         let flags = match mech {
             GssMech::Krb5 => {
-                bindings::GSS_C_DELEG_FLAG
-                    | bindings::GSS_C_MUTUAL_FLAG
+                bindings::GSS_C_MUTUAL_FLAG
                     | bindings::GSS_C_REPLAY_FLAG
                     | bindings::GSS_C_SEQUENCE_FLAG
                     | bindings::GSS_C_CONF_FLAG
@@ -501,7 +504,6 @@ impl GssClientCtx {
                     | bindings::GSS_C_ANON_FLAG
                     | bindings::GSS_C_PROT_READY_FLAG
                     | bindings::GSS_C_TRANS_FLAG
-                    | bindings::GSS_C_DELEG_POLICY_FLAG
             }
             GssMech::Spnego => {
                 bindings::GSS_C_MUTUAL_FLAG
@@ -578,6 +580,7 @@ impl GssClientCtx {
 
     fn wrap(&mut self, encrypt: bool, buf: &[u8]) -> crate::Result<Vec<u8>> {
         let mut minor = 0;
+        let mut confidential = 0;
         let mut buf_in = GssBuf::from(buf);
         let mut buf_out = GssOwnedBuf::new();
         let major = unsafe {
@@ -587,17 +590,23 @@ impl GssClientCtx {
                 if encrypt { 1 } else { 0 },
                 bindings::GSS_C_QOP_DEFAULT,
                 buf_in.as_ptr(),
-                ptr::null_mut(),
+                &mut confidential,
                 buf_out.as_ptr(),
             )
         };
         check_gss_ok(major, minor)?;
+        if encrypt && confidential == 0 {
+            return Err(HdfsError::SASLError(
+                "GSSAPI did not encrypt the RPC".into(),
+            ));
+        }
 
         Ok(buf_out.to_vec())
     }
 
-    fn unwrap(&mut self, buf: &[u8]) -> crate::Result<Vec<u8>> {
+    fn unwrap(&mut self, buf: &[u8], require_privacy: bool) -> crate::Result<Vec<u8>> {
         let mut minor = 0;
+        let mut confidential = 0;
         let mut buf_in = GssBuf::from(buf);
         let mut buf_out = GssOwnedBuf::new();
         let major = unsafe {
@@ -606,11 +615,16 @@ impl GssClientCtx {
                 self.ctx,
                 buf_in.as_ptr(),
                 buf_out.as_ptr(),
-                ptr::null_mut(),
+                &mut confidential,
                 ptr::null_mut(),
             )
         };
         check_gss_ok(major, minor)?;
+        if require_privacy && confidential == 0 {
+            return Err(HdfsError::SASLError(
+                "Expected an encrypted GSSAPI RPC".into(),
+            ));
+        }
 
         Ok(buf_out.to_vec())
     }
@@ -656,10 +670,32 @@ impl Drop for GssClientCtx {
 }
 
 #[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SecurityLayer {
     None = 1,
     Integrity = 2,
     Confidentiality = 4,
+}
+
+impl From<RpcProtection> for SecurityLayer {
+    fn from(protection: RpcProtection) -> Self {
+        match protection {
+            RpcProtection::Authentication => Self::None,
+            RpcProtection::Integrity => Self::Integrity,
+            RpcProtection::Privacy => Self::Confidentiality,
+        }
+    }
+}
+
+impl SecurityLayer {
+    fn select(offered: u8, preferences: &[RpcProtection]) -> crate::Result<Self> {
+        preferences
+            .iter()
+            .copied()
+            .map(Self::from)
+            .find(|&layer| offered & layer as u8 != 0)
+            .ok_or_else(|| HdfsError::SASLError("No supported security layer found".into()))
+    }
 }
 
 fn check_gss_ok(major: u32, minor: u32) -> crate::Result<()> {
@@ -731,6 +767,8 @@ fn display_status(status_value: u32, status_type: i32, mech_type: bindings::gss_
 
 #[derive(Debug)]
 pub(crate) struct GssapiSession {
+    /// The protections the client accepts
+    protections: Vec<RpcProtection>,
     state: GssapiState,
     effective_user: Option<String>,
 }
@@ -754,23 +792,43 @@ impl fmt::Debug for GssapiState {
 }
 
 impl GssapiSession {
+    /// Creates a session that authenticates the server as `target`, the server principal the
+    /// client accepted under its configured principal policy.
     pub(crate) fn new(
-        service: &str,
-        hostname: &str,
+        target: &str,
         effective_user: Option<String>,
         auth: Option<std::sync::Arc<ClientAuth>>,
+        protections: Vec<RpcProtection>,
     ) -> crate::Result<Self> {
-        let targ_name = format!("{service}@{hostname}");
-
-        let target = GssName::with_target(&targ_name)?;
+        // The expected principal is a full Kerberos name.
+        let target = GssName::with_principal(target)?;
         let credential = match auth.as_deref().and_then(ClientAuth::credentials) {
             Some(credentials) => Some(GssCred::acquire(credentials)?),
             None => None,
         };
-        let state = GssapiState::Pending(GssClientCtx::with_credential(target, credential));
+        let state = GssapiState::Pending(GssClientCtx::with_mech_and_credential(
+            target,
+            GssMech::Krb5,
+            credential,
+        ));
         Ok(Self {
+            protections,
             state,
             effective_user,
+        })
+    }
+
+    pub(crate) fn canonical_principal(service: &str, host: &str) -> crate::Result<String> {
+        resolve_advertised_principal(service, host, |import| {
+            let name = match import {
+                PrincipalImport::HostBased(name) => GssName::with_target(name),
+                PrincipalImport::KerberosPrincipal(name) => GssName::with_principal(name),
+            };
+            name.and_then(|name| name.canonicalize_kerberos())
+                .and_then(|name| name.display_name())
+                .map_err(|error| {
+                    HdfsError::SASLError(format!("Invalid advertised Kerberos principal: {error}"))
+                })
         })
     }
 
@@ -779,6 +837,43 @@ impl GssapiSession {
         let name = cred.name()?;
         name.display_name()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrincipalImport<'a> {
+    HostBased(&'a str),
+    KerberosPrincipal(&'a str),
+}
+
+fn resolve_advertised_principal(
+    service: &str,
+    host: &str,
+    mut canonicalize: impl FnMut(PrincipalImport<'_>) -> crate::Result<String>,
+) -> crate::Result<String> {
+    let has_realm = |principal: &str| {
+        principal
+            .rsplit_once('@')
+            .is_some_and(|(_, realm)| !realm.is_empty())
+    };
+
+    // Host-based import honors Kerberos host-to-realm mappings. Some GSSAPI libraries return
+    // an empty referral realm for unmapped hosts, so preserve the default realm in that case.
+    if !host.contains('@') {
+        let principal = canonicalize(PrincipalImport::HostBased(&format!("{service}@{host}")))?;
+        if has_realm(&principal) {
+            return Ok(principal);
+        }
+    }
+
+    let principal = canonicalize(PrincipalImport::KerberosPrincipal(&format!(
+        "{service}/{host}"
+    )))?;
+    if !has_realm(&principal) {
+        return Err(HdfsError::SASLError(
+            "Cannot determine the realm of the advertised Kerberos principal".into(),
+        ));
+    }
+    Ok(principal)
 }
 
 /// SPNEGO/Kerberos session for HTTP `Authorization: Negotiate` flows.
@@ -827,6 +922,12 @@ impl SpnegoSession {
     }
 }
 
+impl RpcSaslSession for GssapiSession {
+    fn is_complete(&self) -> bool {
+        matches!(self.state, GssapiState::Completed(_))
+    }
+}
+
 impl SaslSession for GssapiSession {
     fn step(&mut self, token: Option<&[u8]>) -> crate::Result<(Vec<u8>, bool)> {
         match core::mem::replace(&mut self.state, GssapiState::Errored) {
@@ -850,30 +951,23 @@ impl SaslSession for GssapiSession {
                 let input = token.ok_or(HdfsError::SASLError(
                     "Token not provided during kerberos SASL negotiation".to_string(),
                 ))?;
-                let unwrapped = ctx.unwrap(input)?;
+                let unwrapped = ctx.unwrap(input, false)?;
                 if unwrapped.len() != 4 {
                     return Err(HdfsError::SASLError("Bad final token".to_string()));
                 }
 
-                let supported_sec = unwrapped[0];
-
-                let (response, wrap) = if supported_sec & SecurityLayer::Confidentiality as u8 > 0 {
-                    (
-                        [SecurityLayer::Confidentiality as u8, 0xFF, 0xFF, 0xFF],
-                        Some(true),
-                    )
-                } else if supported_sec & SecurityLayer::Integrity as u8 > 0 {
-                    (
-                        [SecurityLayer::Integrity as u8, 0xFF, 0xFF, 0xFF],
-                        Some(false),
-                    )
-                } else if supported_sec & SecurityLayer::None as u8 > 0 {
-                    ([SecurityLayer::None as u8, 0x00, 0x00, 0x00], None)
-                } else {
-                    return Err(HdfsError::SASLError(
-                        "No supported security layer found".to_string(),
-                    ));
+                let layer = SecurityLayer::select(unwrapped[0], &self.protections)?;
+                let (max_buffer_byte, wrap) = match layer {
+                    SecurityLayer::None => (0, None),
+                    SecurityLayer::Integrity => (0xFF, Some(false)),
+                    SecurityLayer::Confidentiality => (0xFF, Some(true)),
                 };
+                let response = [
+                    layer as u8,
+                    max_buffer_byte,
+                    max_buffer_byte,
+                    max_buffer_byte,
+                ];
 
                 let principal = ctx.source_name()?.display_name()?;
 
@@ -905,8 +999,8 @@ impl SaslSession for GssapiSession {
 
     fn decode(&mut self, buf: &[u8]) -> crate::Result<Vec<u8>> {
         match self.state {
-            GssapiState::Completed((_, Some((ref mut ctx, _)))) => {
-                let unwrapped = ctx.unwrap(buf)?;
+            GssapiState::Completed((_, Some((ref mut ctx, encrypt)))) => {
+                let unwrapped = ctx.unwrap(buf, encrypt)?;
                 Ok(unwrapped.to_vec())
             }
             _ => Err(HdfsError::SASLError(
@@ -932,6 +1026,78 @@ impl SaslSession for GssapiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_principal_uses_the_host_realm_when_present() {
+        let principal = resolve_advertised_principal("hdfs", "nn.example.test", |import| {
+            assert_eq!(import, PrincipalImport::HostBased("hdfs@nn.example.test"));
+            Ok("hdfs/nn.example.test@SERVICE.EXAMPLE".into())
+        })
+        .unwrap();
+        assert_eq!(principal, "hdfs/nn.example.test@SERVICE.EXAMPLE");
+    }
+
+    #[test]
+    fn advertised_principal_falls_back_when_the_host_realm_is_empty() {
+        let mut imports = [
+            (
+                PrincipalImport::HostBased("hdfs@nn.example.test"),
+                "hdfs/nn.example.test@",
+            ),
+            (
+                PrincipalImport::KerberosPrincipal("hdfs/nn.example.test"),
+                "hdfs/nn.example.test@CLIENT.EXAMPLE",
+            ),
+        ]
+        .into_iter();
+        let principal = resolve_advertised_principal("hdfs", "nn.example.test", |import| {
+            let (expected, principal) = imports.next().unwrap();
+            assert_eq!(import, expected);
+            Ok(principal.into())
+        })
+        .unwrap();
+        assert_eq!(principal, "hdfs/nn.example.test@CLIENT.EXAMPLE");
+        assert!(imports.next().is_none());
+    }
+
+    #[test]
+    fn advertised_principal_preserves_an_explicit_realm() {
+        let principal =
+            resolve_advertised_principal("hdfs", "nn.example.test@ADVERTISED.EXAMPLE", |import| {
+                assert_eq!(
+                    import,
+                    PrincipalImport::KerberosPrincipal("hdfs/nn.example.test@ADVERTISED.EXAMPLE")
+                );
+                Ok("hdfs/nn.example.test@ADVERTISED.EXAMPLE".into())
+            })
+            .unwrap();
+        assert_eq!(principal, "hdfs/nn.example.test@ADVERTISED.EXAMPLE");
+    }
+
+    #[test]
+    fn kerberos_protection_uses_the_first_supported_preference() {
+        let offered = SecurityLayer::Confidentiality as u8 | SecurityLayer::None as u8;
+        let preferences = [
+            RpcProtection::Integrity,
+            RpcProtection::Authentication,
+            RpcProtection::Privacy,
+        ];
+        assert_eq!(
+            SecurityLayer::select(offered, &preferences).unwrap(),
+            SecurityLayer::None
+        );
+        assert_eq!(
+            SecurityLayer::select(offered, &crate::security::DEFAULT_PROTECTIONS).unwrap(),
+            SecurityLayer::Confidentiality
+        );
+    }
+
+    #[test]
+    fn kerberos_rpc_does_not_request_credential_forwarding() {
+        let context = GssClientCtx::with_mech_and_credential(GssName::new(), GssMech::Krb5, None);
+        let forwarding = bindings::GSS_C_DELEG_FLAG | bindings::GSS_C_DELEG_POLICY_FLAG;
+        assert_eq!(context.flags & forwarding, 0);
+    }
 
     #[test]
     fn gss_major_status_debug_decodes_routine_error_as_a_value() {

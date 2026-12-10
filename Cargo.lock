@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "hadoop-native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bumpalo",
@@ -899,6 +899,7 @@ dependencies = [
  "cbc",
  "cipher",
  "des",
+ "dns-lookup",
  "hex",
  "hmac",
  "libloading 0.9.1",
@@ -3157,7 +3158,9 @@ dependencies = [
  "prost-build",
  "protobuf-src",
  "rand",
+ "roxmltree",
  "tempfile",
+ "thiserror",
  "tokio",
  "which 8.0.6",
 ]

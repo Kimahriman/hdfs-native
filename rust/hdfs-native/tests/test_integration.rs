@@ -103,6 +103,29 @@ mod test {
         let dfs = MiniDfs::with_features(&HashSet::from([DfsFeatures::Security]));
         let client = ClientBuilder::new().build().unwrap();
 
+        let conf_dir = tempfile::tempdir().unwrap();
+        let client_with_pattern = |pattern: Option<&str>| {
+            let config = [("hadoop.security.authentication", "kerberos")]
+                .into_iter()
+                .chain(pattern.map(|value| ("dfs.namenode.kerberos.principal.pattern", value)));
+            ClientBuilder::new()
+                .with_url(&dfs.url)
+                .with_config_dir(conf_dir.path().to_str().unwrap())
+                .with_config(config)
+                .build()
+                .unwrap()
+        };
+        for pattern in [None, Some("hdfs/*@*")] {
+            client_with_pattern(pattern)
+                .get_file_info("/")
+                .await
+                .unwrap();
+        }
+        for pattern in ["other/*@*", ""] {
+            let result = client_with_pattern(Some(pattern)).get_file_info("/").await;
+            assert!(matches!(result, Err(HdfsError::SASLError(_))), "{result:?}");
+        }
+
         test_feature_round_trip(&client).await.unwrap();
         test_relative_paths(&client, true).await.unwrap();
         test_permission_checks(&client, false).await.unwrap();
@@ -161,6 +184,14 @@ mod test {
                 EnvVarGuard::set("HADOOP_TOKEN_FILE_LOCATION", token_file.to_str().unwrap());
             let token_client = ClientBuilder::new().with_url(url).build().unwrap();
             test_feature_round_trip(&token_client).await.unwrap();
+            ClientBuilder::new()
+                .with_url(url)
+                .with_config([("hadoop.security.authentication", "simple")])
+                .build()
+                .unwrap()
+                .get_file_info("/")
+                .await
+                .unwrap();
 
             // Token services are IP addresses, like Java's, so a client that connects by
             // hostname finds the token too
@@ -496,6 +527,26 @@ mod test {
         let client = ClientBuilder::new().build().unwrap();
 
         test_feature_round_trip(&client).await.unwrap();
+        if !has_ha
+            && features.contains(&DfsFeatures::Security)
+            && !features.contains(&DfsFeatures::Token)
+            && (features.contains(&DfsFeatures::Integrity)
+                || features.contains(&DfsFeatures::Privacy))
+        {
+            let conf_dir = tempfile::tempdir().unwrap();
+            ClientBuilder::new()
+                .with_url(&dfs.url)
+                .with_config_dir(conf_dir.path().to_str().unwrap())
+                .with_config([
+                    ("hadoop.security.authentication", "kerberos"),
+                    ("dfs.namenode.kerberos.principal", "hdfs/_HOST"),
+                ])
+                .build()
+                .unwrap()
+                .get_file_info("/")
+                .await
+                .unwrap();
+        }
         if has_ha {
             test_observer_read(&client).await.unwrap();
         }
@@ -503,6 +554,14 @@ mod test {
             && features.contains(&DfsFeatures::Security)
             && !features.contains(&DfsFeatures::Token)
         {
+            ClientBuilder::new()
+                .with_url(&dfs.url)
+                .with_config([("dfs.namenode.kerberos.principal", "")])
+                .build()
+                .unwrap()
+                .get_file_info("/")
+                .await
+                .unwrap();
             test_delegation_tokens(&client, &dfs.url, "ha-hdfs:minidfs-ns").await;
         }
     }

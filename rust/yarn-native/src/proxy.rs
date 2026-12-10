@@ -6,14 +6,19 @@ use std::sync::{
 use std::time::Duration;
 
 use bytes::Bytes;
-use hadoop_native::rpc::{RpcConnection, RpcConnectionOptions};
+use hadoop_native::rpc::{RpcCallError, RpcConnection, RpcConnectionSettings};
 use hadoop_native::security::ClientAuth;
-use hadoop_native::{HadoopError, Result};
-use log::warn;
+use hadoop_native::security::KerberosServerPrincipal;
+use log::{debug, warn};
+use prost::Message;
 use rand::RngExt;
 use tokio::runtime::Handle;
 
+use hadoop_native::security::user::Token;
+
+use crate::client::sleep_on;
 use crate::config::Configuration;
+use crate::{Result, YarnError};
 
 const STANDBY_EXCEPTION: &str = "org.apache.hadoop.ipc.StandbyException";
 const RETRIABLE_EXCEPTION: &str = "org.apache.hadoop.ipc.RetriableException";
@@ -26,12 +31,6 @@ const INVALID_TOKEN_EXCEPTION: &str = "org.apache.hadoop.security.token.SecretMa
 /// Hadoop RPC protocol name for ResourceManager client calls.
 pub const APPLICATION_CLIENT_PROTOCOL: &str =
     "org.apache.hadoop.yarn.api.ApplicationClientProtocolPB";
-/// Hadoop RPC protocol name for ApplicationMaster to ResourceManager calls.
-pub const APPLICATION_MASTER_PROTOCOL: &str =
-    "org.apache.hadoop.yarn.api.ApplicationMasterProtocolPB";
-/// Hadoop RPC protocol name for ApplicationMaster to NodeManager calls.
-pub const CONTAINER_MANAGEMENT_PROTOCOL: &str =
-    "org.apache.hadoop.yarn.api.ContainerManagementProtocolPB";
 /// Delegation token kind used by ResourceManager client calls.
 pub const RM_DELEGATION_TOKEN_KIND: &str = "RM_DELEGATION_TOKEN";
 
@@ -81,8 +80,15 @@ impl RpcProtocol {
 #[derive(Debug)]
 struct ProxyConnection {
     address: String,
-    inner: tokio::sync::Mutex<Option<RpcConnection<()>>>,
+    /// The principal this ResourceManager must prove it holds, from `yarn.resourcemanager.principal`
+    server_principal: Option<KerberosServerPrincipal>,
+    /// This endpoint's own token service, as tokens issued by it name it
+    endpoint_service: String,
+    inner: tokio::sync::Mutex<Option<Arc<RpcConnection<()>>>>,
     rpc_protocol: RpcProtocol,
+    /// This endpoint's own token service, also looked up when a token isn't found under the
+    /// protocol's token service, like Hadoop's token selectors do.
+    token_service_aliases: Vec<String>,
     effective_user: Option<String>,
     auth: Option<Arc<ClientAuth>>,
     config: Arc<Configuration>,
@@ -91,49 +97,83 @@ struct ProxyConnection {
 
 #[derive(Debug)]
 enum ProxyCallError {
-    BeforeRequest(HadoopError),
-    AfterRequest(HadoopError),
+    BeforeRequest(YarnError),
+    AfterRequest(YarnError),
+    UnrelatedFatal(YarnError),
 }
 
 impl ProxyCallError {
-    fn before_request(error: HadoopError) -> Self {
+    fn before_request(error: YarnError) -> Self {
         Self::BeforeRequest(error)
     }
 
-    fn after_request(error: HadoopError) -> Self {
+    fn after_request(error: YarnError) -> Self {
         Self::AfterRequest(error)
     }
 
-    fn error(&self) -> &HadoopError {
+    fn error(&self) -> &YarnError {
         match self {
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
-    fn into_error(self) -> HadoopError {
+    /// Converts this into the error that [`YarnProxy::call`] returns.
+    ///
+    /// Only an exception the server raised for the request is mapped to a dedicated variant,
+    /// such as [`YarnError::ApplicationNotFound`]. Connection and authentication errors are
+    /// returned unchanged.
+    fn into_error(self) -> YarnError {
         match self {
-            Self::BeforeRequest(error) | Self::AfterRequest(error) => error,
+            Self::AfterRequest(YarnError::RPCError(exception, message)) => {
+                YarnError::from_rpc_exception(exception, message)
+            }
+            Self::BeforeRequest(error)
+            | Self::AfterRequest(error)
+            | Self::UnrelatedFatal(error) => error,
         }
     }
 
     fn is_pre_request_connection_error(&self) -> bool {
-        matches!(self, Self::BeforeRequest(HadoopError::IOError(_)))
+        matches!(self, Self::BeforeRequest(YarnError::IOError(_)))
+    }
+
+    fn is_unrelated_fatal(&self) -> bool {
+        matches!(self, Self::UnrelatedFatal(_))
     }
 }
 
 impl ProxyConnection {
     fn new(
         address: String,
+        endpoint_service: String,
         rpc_protocol: RpcProtocol,
         effective_user: Option<String>,
         auth: Option<Arc<ClientAuth>>,
         config: Arc<Configuration>,
         handle: Handle,
     ) -> Self {
+        // Tokens can name this endpoint by its resolved service, or by its configured address when
+        // the two differ, such as when `hadoop.security.token.service.use_ip` changed
+        let mut token_service_aliases = Vec::new();
+        for candidate in [endpoint_service.clone(), address.clone()] {
+            if candidate != rpc_protocol.token_service
+                && !token_service_aliases.contains(&candidate)
+            {
+                token_service_aliases.push(candidate);
+            }
+        }
+        let server_principal = config
+            .server_principal()
+            .map(|principal| KerberosServerPrincipal::Configured(principal.to_owned()));
         Self {
             address,
+            server_principal,
+            endpoint_service,
             inner: tokio::sync::Mutex::new(None),
             rpc_protocol,
+            token_service_aliases,
             effective_user,
             auth,
             config,
@@ -148,41 +188,57 @@ impl ProxyConnection {
         write: bool,
     ) -> std::result::Result<Bytes, ProxyCallError> {
         for attempt in 0..2 {
-            let rpc_response = {
-                let mut connection = self.inner.lock().await;
-                match &mut *connection {
-                    Some(connection) if connection.is_alive() => (),
-                    cached => {
-                        *cached = Some(
+            let connection = {
+                let mut cached = self.inner.lock().await;
+                match cached.as_ref() {
+                    Some(connection) if connection.is_alive() => Arc::clone(connection),
+                    _ => {
+                        let connection = Arc::new(
                             RpcConnection::connect(
                                 &self.address,
-                                RpcConnectionOptions {
+                                RpcConnectionSettings {
                                     protocol: &self.rpc_protocol.protocol,
                                     token_kind: &self.rpc_protocol.token_kind,
                                     token_service: &self.rpc_protocol.token_service,
                                     effective_user: self.effective_user.clone(),
                                     auth: self.auth.clone(),
+                                    token_service_aliases: &self.token_service_aliases,
+                                    token: None,
+                                    server_principal: self.server_principal.clone(),
                                 },
                                 None,
                                 &self.config,
                                 &self.handle,
                             )
                             .await
-                            .map_err(ProxyCallError::before_request)?,
+                            .map_err(|error| ProxyCallError::before_request(error.into()))?,
                         );
+                        *cached = Some(Arc::clone(&connection));
+                        connection
                     }
                 }
-
-                connection.as_ref().unwrap().call(method_name, message)
             };
 
-            match rpc_response.await {
+            match connection.call(method_name, message).await {
                 Ok(bytes) => return Ok(bytes),
-                Err(HadoopError::IOError(error)) if !write && attempt == 0 => {
-                    warn!("IO error on YARN RPC call, retrying: {error:?}");
-                    *self.inner.lock().await = None;
+                Err(error) if attempt == 0 && error.can_retry_after_disconnect(!write) => {
+                    warn!("Connection error on YARN RPC call, retrying: {error:?}");
+                    // Drop only the connection that failed. Other calls that failed on it may
+                    // already have reconnected, and that new connection is still good.
+                    let mut cached = self.inner.lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &connection))
+                    {
+                        *cached = None;
+                    }
                 }
-                Err(error) => return Err(ProxyCallError::after_request(error)),
+                Err(RpcCallError::UnrelatedFatal(error)) => {
+                    return Err(ProxyCallError::UnrelatedFatal(error.into()));
+                }
+                Err(error) => {
+                    return Err(ProxyCallError::after_request(error.into_error().into()));
+                }
             }
         }
 
@@ -199,9 +255,11 @@ impl ProxyConnection {
 pub struct YarnProxy {
     connections: Vec<ProxyConnection>,
     current_active: AtomicUsize,
-    failover_max_attempts: u32,
+    /// Endpoint transitions allowed after a failed call, as Hadoop's RMProxy counts failovers
+    max_failovers: u32,
     failover_sleep_base_ms: u64,
     failover_sleep_max_ms: u64,
+    handle: Handle,
 }
 
 impl YarnProxy {
@@ -237,14 +295,20 @@ impl YarnProxy {
         handle: Handle,
     ) -> Result<Self> {
         if addresses.is_empty() || addresses.iter().any(|address| address.trim().is_empty()) {
-            return Err(HadoopError::InvalidArgument(
+            return Err(YarnError::InvalidArgument(
                 "YARN RPC proxy requires non-empty endpoints".to_owned(),
             ));
         }
 
+        // Each endpoint's token service is looked up once. Resolving host names can block, so
+        // callers on async threads build the client on the blocking pool.
+        let endpoint_services: Vec<String> = addresses
+            .iter()
+            .map(|address| config.token_service(address))
+            .collect();
         let rpc_protocol = if rpc_protocol.token_service.is_empty() {
             RpcProtocol {
-                token_service: config.rm_token_service(&addresses),
+                token_service: endpoint_services.join(","),
                 ..rpc_protocol
             }
         } else {
@@ -253,9 +317,11 @@ impl YarnProxy {
 
         let connections: Vec<ProxyConnection> = addresses
             .into_iter()
-            .map(|address| {
+            .zip(endpoint_services)
+            .map(|(address, endpoint_service)| {
                 ProxyConnection::new(
                     address,
+                    endpoint_service,
                     rpc_protocol.clone(),
                     effective_user.clone(),
                     auth.clone(),
@@ -265,17 +331,59 @@ impl YarnProxy {
             })
             .collect();
 
-        let failover_max_attempts = config
-            .failover_max_attempts()
-            .max(connections.len().saturating_sub(1).min(u32::MAX as usize) as u32);
+        // Every other endpoint is tried at least once, even when the configured attempts are fewer
+        let max_failovers = config
+            .failover_max_attempts()?
+            .max(connections.len().saturating_sub(1) as u32);
 
         Ok(Self {
             connections,
             current_active: AtomicUsize::new(0),
-            failover_max_attempts,
+            max_failovers,
             failover_sleep_base_ms: config.failover_sleep_base_ms(),
             failover_sleep_max_ms: config.failover_sleep_max_ms(),
+            handle,
         })
+    }
+
+    /// The service name for tokens to these servers, which covers all of them.
+    pub fn token_service(&self) -> &str {
+        &self.connections[0].rpc_protocol.token_service
+    }
+
+    /// Whether a token was issued by one of these servers, which names it by its service.
+    pub(crate) fn token_is_for_servers(&self, token: &Token) -> bool {
+        self.connections.iter().any(|connection| {
+            token.covers_service(&connection.endpoint_service)
+                || token.covers_service(&connection.address)
+        })
+    }
+
+    /// Call a protocol method with a protobuf request and decode its protobuf response.
+    ///
+    /// Only the method name is logged. YARN messages carry reusable credentials, such as
+    /// delegation token passwords and AMRM tokens.
+    pub(crate) async fn call_message<Req, Res>(
+        &self,
+        method_name: &'static str,
+        message: Req,
+        write: bool,
+    ) -> Result<Res>
+    where
+        Req: Message,
+        Res: Message + Default,
+    {
+        debug!("{method_name} request");
+        let response = self
+            .call(
+                method_name,
+                &message.encode_length_delimited_to_vec(),
+                write,
+            )
+            .await?;
+        let decoded = Res::decode_length_delimited(response)?;
+        debug!("{method_name} response");
+        Ok(decoded)
     }
 
     /// Send an RPC using the configured protocol identity.
@@ -294,16 +402,20 @@ impl YarnProxy {
                         .store(connection_index, Ordering::SeqCst);
                     return Ok(bytes);
                 }
-                Err(error) if is_authentication_error(error.error()) => {
+                Err(error)
+                    if !error.is_unrelated_fatal() && is_authentication_error(error.error()) =>
+                {
                     return Err(error.into_error());
                 }
-                Err(error) if is_non_retriable_rpc_error(error.error()) => {
+                Err(error)
+                    if !error.is_unrelated_fatal() && is_non_retriable_rpc_error(error.error()) =>
+                {
                     return Err(error.into_error());
                 }
                 Err(error) if write && !is_safe_write_failover_error(&error) => {
                     return Err(error.into_error());
                 }
-                Err(error) if failovers >= self.failover_max_attempts => {
+                Err(error) if failovers >= self.max_failovers => {
                     return Err(error.into_error());
                 }
                 Err(error) => {
@@ -311,12 +423,18 @@ impl YarnProxy {
                         warn!("YARN ResourceManager RPC failed: {:?}", error.error());
                     }
                     failovers += 1;
-                    if failovers.is_multiple_of(self.connections.len() as u32) {
-                        tokio::time::sleep(exponential_failover_sleep(
-                            self.failover_sleep_base_ms,
-                            self.failover_sleep_max_ms,
-                            failovers / self.connections.len() as u32,
-                        ))
+                    let endpoints = self.connections.len() as u32;
+                    if failovers.is_multiple_of(endpoints) {
+                        // Back off once per pass over the endpoints, starting at the base delay
+                        let pass = failovers / endpoints;
+                        sleep_on(
+                            &self.handle,
+                            exponential_failover_sleep(
+                                self.failover_sleep_base_ms,
+                                self.failover_sleep_max_ms,
+                                pass - 1,
+                            ),
+                        )
                         .await;
                     }
                     connection_index = (connection_index + 1) % self.connections.len();
@@ -330,20 +448,18 @@ fn is_retriable(exception: &str) -> bool {
     matches!(exception, STANDBY_EXCEPTION | RETRIABLE_EXCEPTION)
 }
 
-fn is_retriable_error(error: &HadoopError) -> bool {
+fn is_retriable_error(error: &YarnError) -> bool {
     matches!(
         error,
-        HadoopError::RPCError(exception, _) | HadoopError::FatalRPCError(exception, _)
+        YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _)
             if is_retriable(exception)
     )
 }
 
-fn is_authentication_error(error: &HadoopError) -> bool {
+fn is_authentication_error(error: &YarnError) -> bool {
     match error {
-        HadoopError::SASLError(_) | HadoopError::GSSAPIError(..) | HadoopError::NoSASLMechanism => {
-            true
-        }
-        HadoopError::RPCError(exception, _) | HadoopError::FatalRPCError(exception, _) => {
+        YarnError::SASLError(_) | YarnError::GSSAPIError(..) | YarnError::NoSASLMechanism => true,
+        YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _) => {
             matches!(
                 exception.as_str(),
                 SASL_EXCEPTION
@@ -357,17 +473,21 @@ fn is_authentication_error(error: &HadoopError) -> bool {
     }
 }
 
-fn is_non_retriable_rpc_error(error: &HadoopError) -> bool {
+fn is_non_retriable_rpc_error(error: &YarnError) -> bool {
     matches!(
         error,
-        HadoopError::RPCError(exception, _) if !is_retriable(exception)
+        YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _)
+            if !is_retriable(exception)
     )
 }
 
 fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
+    if error.is_unrelated_fatal() {
+        return false;
+    }
     if matches!(
         error.error(),
-        HadoopError::RPCError(exception, _) | HadoopError::FatalRPCError(exception, _)
+        YarnError::RPCError(exception, _) | YarnError::FatalRPCError(exception, _)
             if is_retriable(exception)
     ) || error.is_pre_request_connection_error()
     {
@@ -376,7 +496,7 @@ fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
 
     matches!(
         error.error(),
-        HadoopError::IOError(error)
+        YarnError::IOError(error)
             if matches!(
                 error.kind(),
                 ErrorKind::AddrNotAvailable
@@ -388,11 +508,14 @@ fn is_safe_write_failover_error(error: &ProxyCallError) -> bool {
     )
 }
 
+/// The delay after `round` full passes over the endpoints. Like Hadoop's exponential retry
+/// policy, the delay is capped first and then jittered by [0.5, 1.5), so retrying clients spread
+/// out instead of all waking at the cap.
 fn exponential_failover_sleep(base_ms: u64, max_ms: u64, round: u32) -> Duration {
     let factor = 1u64 << round.min(32);
-    let uncapped = base_ms.saturating_mul(factor);
-    let jittered = (uncapped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
-    Duration::from_millis(jittered.min(max_ms))
+    let capped = base_ms.saturating_mul(factor).min(max_ms);
+    let jittered = (capped as f64 * rand::rng().random_range(0.5..1.5)) as u64;
+    Duration::from_millis(jittered)
 }
 
 #[cfg(test)]
@@ -402,26 +525,26 @@ mod tests {
         exponential_failover_sleep, is_authentication_error, is_retriable_error,
         is_safe_write_failover_error,
     };
-    use crate::config::Configuration;
-    use hadoop_native::HadoopError;
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use crate::YarnError;
+    use crate::config::test_configuration;
+    use std::{sync::Arc, time::Duration};
     use tokio::runtime::Handle;
 
     #[test]
     fn standby_errors_are_retriable() {
-        assert!(is_retriable_error(&HadoopError::RPCError(
+        assert!(is_retriable_error(&YarnError::RPCError(
             STANDBY_EXCEPTION.to_owned(),
             "ResourceManager is standby".to_owned()
         )));
-        assert!(is_retriable_error(&HadoopError::FatalRPCError(
+        assert!(is_retriable_error(&YarnError::FatalRPCError(
             STANDBY_EXCEPTION.to_owned(),
             "ResourceManager is standby".to_owned()
         )));
-        assert!(is_retriable_error(&HadoopError::RPCError(
+        assert!(is_retriable_error(&YarnError::RPCError(
             RETRIABLE_EXCEPTION.to_owned(),
             "try again".to_owned()
         )));
-        assert!(!is_retriable_error(&HadoopError::RPCError(
+        assert!(!is_retriable_error(&YarnError::RPCError(
             "java.io.IOException".to_owned(),
             "request failed".to_owned()
         )));
@@ -429,12 +552,12 @@ mod tests {
 
     #[test]
     fn authentication_errors_are_not_failed_over() {
-        assert!(is_authentication_error(&HadoopError::NoSASLMechanism));
-        assert!(is_authentication_error(&HadoopError::FatalRPCError(
+        assert!(is_authentication_error(&YarnError::NoSASLMechanism));
+        assert!(is_authentication_error(&YarnError::FatalRPCError(
             "javax.security.sasl.SaslException".to_owned(),
             "authentication failed".to_owned()
         )));
-        assert!(!is_authentication_error(&HadoopError::RPCError(
+        assert!(!is_authentication_error(&YarnError::RPCError(
             STANDBY_EXCEPTION.to_owned(),
             "ResourceManager is standby".to_owned()
         )));
@@ -442,24 +565,36 @@ mod tests {
 
     #[test]
     fn write_failover_requires_a_known_safe_error() {
-        let standby = ProxyCallError::after_request(HadoopError::RPCError(
+        let standby = ProxyCallError::after_request(YarnError::RPCError(
             STANDBY_EXCEPTION.to_owned(),
             "ResourceManager is standby".to_owned(),
         ));
         assert!(is_safe_write_failover_error(&standby));
 
-        let retriable = ProxyCallError::after_request(HadoopError::RPCError(
+        let retriable = ProxyCallError::after_request(YarnError::RPCError(
             RETRIABLE_EXCEPTION.to_owned(),
             "try again".to_owned(),
         ));
         assert!(is_safe_write_failover_error(&retriable));
 
-        let connect_error = ProxyCallError::before_request(HadoopError::IOError(
+        let fatal = ProxyCallError::after_request(YarnError::FatalRPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "connection closed".to_owned(),
+        ));
+        assert!(is_safe_write_failover_error(&fatal));
+
+        let unrelated_fatal = ProxyCallError::UnrelatedFatal(YarnError::FatalRPCError(
+            RETRIABLE_EXCEPTION.to_owned(),
+            "connection closed".to_owned(),
+        ));
+        assert!(!is_safe_write_failover_error(&unrelated_fatal));
+
+        let connect_error = ProxyCallError::before_request(YarnError::IOError(
             std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
         ));
         assert!(is_safe_write_failover_error(&connect_error));
 
-        let ambiguous_error = ProxyCallError::after_request(HadoopError::IOError(
+        let ambiguous_error = ProxyCallError::after_request(YarnError::IOError(
             std::io::Error::from(std::io::ErrorKind::ConnectionReset),
         ));
         assert!(!is_safe_write_failover_error(&ambiguous_error));
@@ -473,8 +608,9 @@ mod tests {
         let next = exponential_failover_sleep(500, 15_000, 1);
         assert!((Duration::from_millis(500)..Duration::from_millis(1_500)).contains(&next));
 
+        // Capped at 15s, then jittered up to 1.5x
         let capped = exponential_failover_sleep(500, 15_000, 10);
-        assert!(capped <= Duration::from_millis(15_000));
+        assert!((Duration::from_millis(7_500)..Duration::from_millis(22_500)).contains(&capped));
     }
 
     #[test]
@@ -485,19 +621,10 @@ mod tests {
             .unwrap();
 
         runtime.block_on(async {
-            let config = Arc::new(
-                Configuration::new(
-                    None,
-                    Some(HashMap::from([
-                        (
-                            "yarn.client.failover-max-attempts".to_owned(),
-                            "0".to_owned(),
-                        ),
-                        ("ipc.client.connect.timeout".to_owned(), "100".to_owned()),
-                    ])),
-                )
-                .unwrap(),
-            );
+            let config = Arc::new(test_configuration(&[
+                ("yarn.client.failover-max-attempts", "0"),
+                ("ipc.client.connect.timeout", "100"),
+            ]));
             let proxy = YarnProxy::with_addresses(
                 vec!["rm0:8032".to_owned(), "rm1:8032".to_owned()],
                 config,
@@ -508,7 +635,89 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(proxy.failover_max_attempts, 1);
+            // Each of the two endpoints is tried at least once
+            assert_eq!(proxy.max_failovers, 1);
         });
+    }
+
+    fn proxy(addresses: &[&str], settings: &[(&str, &str)]) -> YarnProxy {
+        let config = Arc::new(test_configuration(settings));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        YarnProxy::with_addresses(
+            addresses
+                .iter()
+                .map(|address| (*address).to_owned())
+                .collect(),
+            config,
+            RpcProtocol::application_client_auto(),
+            None,
+            None,
+            runtime.handle().clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn server_exceptions_map_to_typed_errors() {
+        let not_registered = ProxyCallError::after_request(YarnError::RPCError(
+            "org.apache.hadoop.yarn.exceptions.ApplicationMasterNotRegisteredException".to_owned(),
+            "register first".to_owned(),
+        ));
+        assert!(matches!(
+            not_registered.into_error(),
+            YarnError::ApplicationMasterNotRegistered(_)
+        ));
+
+        // Only exceptions the server raised for the request are typed
+        let before = ProxyCallError::before_request(YarnError::RPCError(
+            "org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException".to_owned(),
+            "missing".to_owned(),
+        ));
+        assert!(matches!(before.into_error(), YarnError::RPCError(..)));
+    }
+
+    #[test]
+    fn resource_manager_token_services_follow_hadoop_ip_setting() {
+        let ip_addresses = &["127.0.0.1:8032", "127.0.0.2:8032"];
+        let use_hostname = &[("hadoop.security.token.service.use_ip", "false")];
+        assert_eq!(
+            proxy(ip_addresses, &[]).token_service(),
+            "127.0.0.1:8032,127.0.0.2:8032"
+        );
+        assert_eq!(
+            proxy(ip_addresses, use_hostname).token_service(),
+            "127.0.0.1:8032,127.0.0.2:8032"
+        );
+        assert_eq!(
+            proxy(&["rm1.example:8032", "rm2.example:8032"], use_hostname).token_service(),
+            "rm1.example:8032,rm2.example:8032"
+        );
+        assert_eq!(
+            proxy(&["localhost:8032"], &[]).token_service(),
+            "127.0.0.1:8032"
+        );
+        assert_eq!(
+            proxy(&["localhost:8032"], use_hostname).token_service(),
+            "localhost:8032"
+        );
+    }
+
+    #[test]
+    fn endpoints_also_look_tokens_up_by_their_own_service() {
+        let use_hostname = &[("hadoop.security.token.service.use_ip", "false")];
+        let proxy = proxy(&["rm0:8032", "rm1:8032"], use_hostname);
+
+        let combined = &proxy.connections[0].rpc_protocol.token_service;
+        assert!(combined.contains(','), "{combined}");
+        for connection in &proxy.connections {
+            assert_eq!(connection.token_service_aliases.len(), 1);
+            assert!(combined.contains(&connection.token_service_aliases[0]));
+        }
+
+        // A single endpoint's service is the protocol's service, so it needs no alias
+        let proxy = super::tests::proxy(&["rm0:8032"], use_hostname);
+        assert!(proxy.connections[0].token_service_aliases.is_empty());
     }
 }
