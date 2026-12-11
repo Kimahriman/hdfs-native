@@ -1,0 +1,19 @@
+[package]
+name = "yarn-native-python"
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/Kimahriman/hdfs-native"
+keywords = ["hadoop", "yarn"]
+description = "Python bindings for the native YARN client in Rust"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "yarn_native_python"
+crate-type = ["cdylib"]
+doc = false
+
+[dependencies]
+env_logger = { workspace = true }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311", "abi3t-py315"] }
+yarn-native = { path = "../../rust/yarn-native" }

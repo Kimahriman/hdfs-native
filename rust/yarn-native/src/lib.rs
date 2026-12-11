@@ -30,6 +30,15 @@
 //!     .unwrap();
 //! # }
 //! ```
+//!
+//! The [`sync`] module provides a blocking client for callers that do not use Tokio directly.
+//! ```rust,no_run
+//! use yarn_native::sync::YarnClientBuilder;
+//!
+//! let client = YarnClientBuilder::new().build()?;
+//! let metrics = client.get_cluster_metrics()?;
+//! # Ok::<(), yarn_native::YarnError>(())
+//! ```
 pub mod client;
 pub(crate) mod config;
 pub(crate) mod error;
@@ -40,6 +49,7 @@ pub(crate) mod proto;
 pub(crate) mod proxy;
 pub mod records;
 pub(crate) mod resourcemanager;
+pub mod sync;
 
 pub use client::{ApplicationFilter, IORuntime, NewApplication, YarnClient, YarnClientBuilder};
 pub use error::{Result, YarnError};

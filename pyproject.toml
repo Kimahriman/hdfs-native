@@ -5,7 +5,10 @@ requires-python = ">=3.11"
 dependencies = []
 
 [dependency-groups]
-dev = ["prek"]
+dev = ["prek", "ruff>=0.14.4", "ty>=0.0.4"]
 
 [tool.uv]
 package = false
+
+[tool.uv.workspace]
+members = ["python/hdfs-native", "python/yarn-native"]

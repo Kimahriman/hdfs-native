@@ -1,4 +1,8 @@
-[![Build](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/rust-test.yml?branch=master)](https://github.com/Kimahriman/hdfs-native/actions/workflows/rust-test.yml?query=branch%3Amaster)
+[![Hadoop Rust tests](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/rust-hadoop-test.yml?branch=master&label=Hadoop%20Rust)](https://github.com/Kimahriman/hdfs-native/actions/workflows/rust-hadoop-test.yml?query=branch%3Amaster)
+[![HDFS Rust tests](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/rust-hdfs-test.yml?branch=master&label=HDFS%20Rust)](https://github.com/Kimahriman/hdfs-native/actions/workflows/rust-hdfs-test.yml?query=branch%3Amaster)
+[![YARN Rust tests](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/rust-yarn-test.yml?branch=master&label=YARN%20Rust)](https://github.com/Kimahriman/hdfs-native/actions/workflows/rust-yarn-test.yml?query=branch%3Amaster)
+[![HDFS Python tests](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/python-hdfs-test.yml?branch=master&label=HDFS%20Python)](https://github.com/Kimahriman/hdfs-native/actions/workflows/python-hdfs-test.yml?query=branch%3Amaster)
+[![YARN Python tests](https://img.shields.io/github/actions/workflow/status/Kimahriman/hdfs-native/python-yarn-test.yml?branch=master&label=YARN%20Python)](https://github.com/Kimahriman/hdfs-native/actions/workflows/python-yarn-test.yml?query=branch%3Amaster)
 [![Crates.io](https://img.shields.io/crates/v/hdfs-native.svg)](https://crates.io/crates/hdfs-native)
 [![PyPI](https://img.shields.io/pypi/v/hdfs-native.svg)](https://pypi.org/project/hdfs-native)
 [![Rust Docs](https://img.shields.io/docsrs/hdfs-native?label=rust%20docs)](https://docs.rs/hdfs-native/latest/hdfs_native)
@@ -205,7 +209,8 @@ export DYLD_LIBRARY_PATH="$(brew --prefix krb5)/lib${DYLD_LIBRARY_PATH:+:$DYLD_L
 
 ### Python tests
 
-See the [Python README](./python/README.md)
+See the [HDFS Python README](./python/hdfs-native/README.md) and the
+[YARN Python README](./python/yarn-native/README.md).
 
 ## Running benchmarks
 

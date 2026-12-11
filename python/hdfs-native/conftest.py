@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -14,11 +15,12 @@ from hdfs_native import AsyncClient, Client
 
 @pytest.fixture(scope="module")
 def minidfs():
+    minidfs_dir = Path(__file__).resolve().parents[2] / "rust/hdfs-native/minidfs"
     child = subprocess.Popen(
         [
             "mvn",
             "-f",
-            "../rust/hdfs-native/minidfs",
+            str(minidfs_dir),
             "--quiet",
             "clean",
             "compile",

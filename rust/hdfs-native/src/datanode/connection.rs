@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::default::Default;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -517,19 +517,25 @@ impl DatanodeConnectionCache {
     ) -> Option<DatanodeConnection> {
         let url = datanode_url(datanode_id, config);
         let mut state = self.state.lock().unwrap();
-        if state.by_url.is_empty() {
+        let Entry::Occupied(mut entry) = state.by_url.entry(url) else {
             return None;
-        }
+        };
 
-        state.remove_expired(Instant::now());
-        let conn = state
-            .by_url
-            .get_mut(&url)
-            .and_then(|conns| conns.pop_front())
-            .map(|(_, conn)| conn);
-        state.by_url.retain(|_, conns| !conns.is_empty());
-        if state.by_url.is_empty() {
-            self.emptied.notify_one();
+        let now = Instant::now();
+        let conns = entry.get_mut();
+        // Connections are queued in expiry order.
+        while conns
+            .front()
+            .is_some_and(|(expire_at, _)| *expire_at <= now)
+        {
+            conns.pop_front();
+        }
+        let conn = conns.pop_front().map(|(_, conn)| conn);
+        if conns.is_empty() {
+            entry.remove();
+            if state.by_url.is_empty() {
+                self.emptied.notify_one();
+            }
         }
         conn
     }
@@ -1090,9 +1096,10 @@ mod test {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn checkout_skips_expired_connections() {
+    async fn checkout_removes_expired_connections_only_for_requested_datanode() {
         let config = socket_timeout_config(0);
         let datanode = fake_datanode(vec![], Duration::ZERO).await;
+        let other_datanode = fake_datanode(vec![], Duration::ZERO).await;
         let cache = Arc::new(DatanodeConnectionCache::default());
         // Nothing drives this runtime, so the expiry task never runs.
         let idle_runtime = tokio::runtime::Builder::new_current_thread()
@@ -1101,9 +1108,19 @@ mod test {
             .unwrap();
 
         cache.release(connect(&datanode, &config).await, idle_runtime.handle());
+        cache.release(
+            connect(&other_datanode, &config).await,
+            idle_runtime.handle(),
+        );
         tokio::time::sleep(DATANODE_CACHE_EXPIRY).await;
 
         assert!(cache.get(&datanode, &config).is_none());
+        let other_url = datanode_url(&other_datanode, &config);
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.by_url.len(), 1);
+            assert!(state.by_url.contains_key(&other_url));
+        }
         idle_runtime.shutdown_background();
     }
 

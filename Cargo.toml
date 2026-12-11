@@ -3,7 +3,8 @@ members = [
     "rust/hadoop-native",
     "rust/hdfs-native",
     "rust/yarn-native",
-    "python",
+    "python/hdfs-native",
+    "python/yarn-native",
 ]
 resolver = "2"
 

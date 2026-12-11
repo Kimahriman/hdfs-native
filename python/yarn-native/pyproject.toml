@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.14,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "yarn-native"
+description = "Native Apache Hadoop YARN client for Python"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: Implementation :: PyPy",
+]
+
+[dependency-groups]
+dev = ["maturin>=1.14", "pytest~=9.0"]
+
+[project.urls]
+repository = "https://github.com/Kimahriman/hdfs-native"
+
+[tool.maturin]
+module-name = "yarn_native._internal"
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["I"]
