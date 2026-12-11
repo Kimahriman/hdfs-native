@@ -939,11 +939,12 @@ mod tests {
             assert_eq!(read.secret_key("secret"), Some(&[7u8; 129][..]));
         }
 
-        let file = NamedTempFile::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tokens");
         credentials
-            .write_token_file(file.path(), SerializedFormat::default())
+            .write_token_file(&path, SerializedFormat::default())
             .unwrap();
-        assert_eq!(Token::read_token_file(file.path()).unwrap().len(), 2);
+        assert_eq!(Token::read_token_file(&path).unwrap().len(), 2);
     }
 
     #[test]
