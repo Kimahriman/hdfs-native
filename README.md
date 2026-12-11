@@ -58,6 +58,9 @@ methods:
 - `with_kerberos_cache(cache)` — use a credential cache such as
   `FILE:/run/krb5/client.ccache`.
 
+Kerberos RPCs authenticate to the NameNode or ResourceManager without forwarding
+the client's GSSAPI credentials.
+
 For example:
 
 ```rust,no_run
@@ -126,6 +129,9 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 - `dfs.blocksize` - Block size of new files that `WriteOptions` leaves unset, in bytes or with a size suffix such as `128m`. The deprecated `dfs.block.size` is used when it is not set. Without either, the NameNode's default is used
 - `dfs.replication` - Replication of new files that `WriteOptions` leaves unset. Without it, the NameNode's default is used
 - `hadoop.security.authentication` - Enables Kerberos
+- `dfs.namenode.kerberos.principal` - Expected NameNode principal. For `_HOST`, the client prefers the connected endpoint’s canonical hostname when reverse and forward DNS agree, then tries the configured DNS name.
+- `dfs.namenode.kerberos.principal.pattern` - Hadoop glob applied to the advertised Kerberos principal when the expected NameNode principal is omitted. Realm resolution honors Kerberos hostname mappings. Defaults to `*`, as in Hadoop. An empty value disables the pattern fallback.
+- `hadoop.rpc.protection` - Comma-separated RPC protection levels in preference order. The client uses the first configured level supported by the server. The default order is `privacy,integrity,authentication`. An explicit integrity or privacy requirement takes precedence over SIMPLE fallback.
 - `dfs.ha.namenodes` - name service support
 - `dfs.namenode.rpc-address.*` - name service support
 - `dfs.user.home.dir.prefix` - Home directory prefix for HDFS paths
@@ -167,6 +173,8 @@ The Rust implementation is split into three crates:
 - `rust/yarn-native` contains YARN configuration, ResourceManager RPC proxying,
   and YARN protocol definitions.
 
+For Kerberos authentication to a YARN ResourceManager, configure `yarn.resourcemanager.principal`. This accepts a full principal or a principal with `_HOST` in its hostname component.
+
 ## Object store implementation
 
 An object_store implementation for HDFS is provided in the [hdfs-native-object-store](https://github.com/datafusion-contrib/hdfs-native-object-store) crate.
@@ -180,8 +188,8 @@ cargo test -p hdfs-native --features integration-test
 ```
 
 YARN integration tests use a separate Java `MiniYARNCluster` harness under
-`rust/yarn-native/miniyarn/`. They require Java and Maven, but do not need the
-Hadoop command-line binaries:
+`rust/yarn-native/miniyarn/`. They require Java and Maven. The Kerberos case
+starts a local KDC and uses the native GSSAPI library.
 
 ```bash
 cargo test -p yarn-native --features integration-test --test miniyarn

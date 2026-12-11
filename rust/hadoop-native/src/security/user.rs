@@ -120,6 +120,14 @@ impl Token {
         &self.service
     }
 
+    /// Whether the token covers `service`, which is an address or a comma-separated list of them.
+    /// A token issued for several servers, such as the ResourceManagers of an HA cluster, covers
+    /// a service when it names every address in that service. Addresses match whole, so
+    /// `10.0.0.1:803` does not match `10.0.0.1:8032`.
+    pub fn covers_service(&self, service: &str) -> bool {
+        service_covers(&self.service, service)
+    }
+
     /// Replaces the service the token authenticates to.
     pub fn set_service(&mut self, service: impl Into<String>) {
         self.service = service.into();
@@ -660,7 +668,7 @@ impl User {
 
         self.tokens
             .iter()
-            .filter(|t| t.kind == kind && t.service == service)
+            .filter(|t| t.kind == kind && t.covers_service(service))
             .find(|t| {
                 // Ignore any delegation tokens that are set to expire in the next 60 seconds.
                 // Other token kinds don't use the delegation identifier format, so there is no
@@ -718,6 +726,17 @@ impl User {
             principal.to_string()
         }
     }
+}
+
+/// Whether the addresses in `service` are all named by `token_service`. See `get_token`.
+fn service_covers(token_service: &str, service: &str) -> bool {
+    let named: Vec<&str> = token_service.split(',').map(str::trim).collect();
+    let wanted: Vec<&str> = service
+        .split(',')
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+        .collect();
+    !wanted.is_empty() && wanted.iter().all(|address| named.contains(address))
 }
 
 #[cfg(test)]
@@ -1039,5 +1058,23 @@ mod tests {
             assert_eq!(parse_vlong(&mut reader).unwrap(), value);
             assert!(!reader.has_remaining(), "{value}");
         }
+    }
+
+    #[test]
+    fn token_covers_whole_addresses_of_its_service() {
+        let token = Token::new(
+            Vec::new(),
+            Vec::new(),
+            "RM_DELEGATION_TOKEN",
+            "10.0.0.1:8032,10.0.0.2:8032",
+        );
+
+        assert!(token.covers_service("10.0.0.1:8032"));
+        assert!(token.covers_service("10.0.0.2:8032,10.0.0.1:8032"));
+        // Substrings of an address are not the address
+        assert!(!token.covers_service("10.0.0.1:803"));
+        assert!(!token.covers_service("10.0.0.3:8032"));
+        assert!(!token.covers_service("10.0.0.1:8032,10.0.0.3:8032"));
+        assert!(!token.covers_service(""));
     }
 }

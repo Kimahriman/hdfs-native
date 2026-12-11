@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::ops::Deref;
+use std::time::Duration;
 
 use hadoop_native::config::Configuration as HadoopConfiguration;
 
@@ -10,11 +11,17 @@ pub const RM_ADDRESS: &str = "yarn.resourcemanager.address";
 pub const RM_HOSTNAME: &str = "yarn.resourcemanager.hostname";
 pub const RM_HA_ENABLED: &str = "yarn.resourcemanager.ha.enabled";
 pub const RM_HA_IDS: &str = "yarn.resourcemanager.ha.rm-ids";
+const RM_PRINCIPAL: &str = "yarn.resourcemanager.principal";
 const RM_CONNECT_MAX_WAIT_MS: &str = "yarn.resourcemanager.connect.max-wait.ms";
 const RM_CONNECT_RETRY_INTERVAL_MS: &str = "yarn.resourcemanager.connect.retry-interval.ms";
 pub const CLIENT_FAILOVER_MAX_ATTEMPTS: &str = "yarn.client.failover-max-attempts";
 pub const CLIENT_FAILOVER_SLEEP_BASE_MS: &str = "yarn.client.failover-sleep-base-ms";
 pub const CLIENT_FAILOVER_SLEEP_MAX_MS: &str = "yarn.client.failover-sleep-max-ms";
+
+const POLL_INTERVAL_MS: &str = "yarn.client.application-client-protocol.poll-interval-ms";
+const LEGACY_POLL_INTERVAL_MS: &str = "yarn.client.app-submission.poll-interval";
+const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
+const POLL_TIMEOUT_MS: &str = "yarn.client.application-client-protocol.poll-timeout-ms";
 
 const DEFAULT_RM_ADDRESS: &str = "0.0.0.0:8032";
 const DEFAULT_RM_PORT: u16 = 8032;
@@ -26,14 +33,6 @@ const DEFAULT_RM_CONNECT_RETRY_INTERVAL_MS: u64 = 30 * 1_000;
 pub struct Configuration(HadoopConfiguration);
 
 impl Configuration {
-    /// Load Hadoop XML configuration and apply explicit overrides.
-    pub fn new(
-        conf_dir: Option<String>,
-        conf_map: Option<HashMap<String, String>>,
-    ) -> Result<Self> {
-        Ok(Self(HadoopConfiguration::new(conf_dir, conf_map)?))
-    }
-
     /// Asynchronously load Hadoop XML configuration and apply explicit overrides.
     pub async fn new_async(
         conf_dir: Option<String>,
@@ -87,27 +86,42 @@ impl Configuration {
             .collect()
     }
 
-    pub(crate) fn failover_max_attempts(&self) -> u32 {
+    /// The configured Kerberos principal or principal template for ResourceManagers.
+    pub(crate) fn server_principal(&self) -> Option<&str> {
+        self.get(RM_PRINCIPAL)
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())
+    }
+
+    pub(crate) fn failover_max_attempts(&self) -> Result<u32> {
         if let Some(value) = self
             .get(CLIENT_FAILOVER_MAX_ATTEMPTS)
             .and_then(|value| value.trim().parse::<i64>().ok())
         {
-            if value < 0 {
-                return u32::MAX;
+            // -1 means not set, so the attempts follow from the connect max-wait, as in Hadoop
+            if value == -1 {
+                // fall through
+            } else if value < -1 {
+                return Err(YarnError::InvalidArgument(format!(
+                    "{CLIENT_FAILOVER_MAX_ATTEMPTS} must be -1 or a non-negative number"
+                )));
+            } else {
+                return Ok((value as u64).min(u64::from(u32::MAX)) as u32);
             }
-            return (value as u64).min(u64::from(u32::MAX)) as u32;
-        }
-
-        if let Some(attempts) = self.get_u64_option(CLIENT_FAILOVER_MAX_ATTEMPTS) {
-            return attempts.min(u64::from(u32::MAX)) as u32;
         }
 
         let max_wait = self
             .get(RM_CONNECT_MAX_WAIT_MS)
             .and_then(|value| value.trim().parse::<i64>().ok())
             .unwrap_or(DEFAULT_RM_CONNECT_MAX_WAIT_MS as i64);
+        // As in Hadoop's RMProxy, -1 means wait forever and other negative values are invalid
+        if max_wait == -1 {
+            return Ok(u32::MAX);
+        }
         if max_wait < 0 {
-            return u32::MAX;
+            return Err(YarnError::InvalidArgument(format!(
+                "{RM_CONNECT_MAX_WAIT_MS} must be -1 or a non-negative number of milliseconds"
+            )));
         }
 
         let retry_interval = if self.get_boolean(RM_HA_ENABLED, false) {
@@ -116,7 +130,7 @@ impl Configuration {
             self.rm_connect_retry_interval_ms()
         }
         .max(1);
-        (max_wait as u64 / retry_interval).min(u64::from(u32::MAX)) as u32
+        Ok((max_wait as u64 / retry_interval).min(u64::from(u32::MAX)) as u32)
     }
 
     pub(crate) fn failover_sleep_base_ms(&self) -> u64 {
@@ -125,22 +139,34 @@ impl Configuration {
     }
 
     pub(crate) fn failover_sleep_max_ms(&self) -> u64 {
-        let max = self
-            .get_u64_option(CLIENT_FAILOVER_SLEEP_MAX_MS)
-            .unwrap_or_else(|| self.rm_connect_retry_interval_ms());
-        if self.get_boolean(RM_HA_ENABLED, false) {
-            max.max(self.failover_sleep_base_ms())
-        } else {
-            max
+        // An explicit cap is the cap. Only the default is raised to the base delay for HA.
+        match self.get_u64_option(CLIENT_FAILOVER_SLEEP_MAX_MS) {
+            Some(max) => max,
+            None if self.get_boolean(RM_HA_ENABLED, false) => self
+                .rm_connect_retry_interval_ms()
+                .max(self.failover_sleep_base_ms()),
+            None => self.rm_connect_retry_interval_ms(),
         }
     }
 
-    pub(crate) fn rm_token_service(&self, addresses: &[String]) -> String {
-        addresses
-            .iter()
-            .map(|address| self.token_service(address))
-            .collect::<Vec<_>>()
-            .join(",")
+    /// How often to poll the ResourceManager while waiting for an application to be submitted
+    /// or killed.
+    pub(crate) fn poll_interval(&self) -> Duration {
+        let legacy = self.get_u64(LEGACY_POLL_INTERVAL_MS, DEFAULT_POLL_INTERVAL_MS);
+        // Zero would poll in a tight loop, so, as in Hadoop, it means the default
+        match self.get_u64(POLL_INTERVAL_MS, legacy) {
+            0 => Duration::from_millis(DEFAULT_POLL_INTERVAL_MS),
+            millis => Duration::from_millis(millis),
+        }
+    }
+
+    /// How long to wait for an application to be submitted or killed. Negative or unset means
+    /// waiting forever, as in Hadoop.
+    pub(crate) fn poll_timeout(&self) -> Option<Duration> {
+        self.get(POLL_TIMEOUT_MS)
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|millis| *millis >= 0)
+            .map(|millis| Duration::from_millis(millis as u64))
     }
 
     fn get_u64(&self, key: &str, default: u64) -> u64 {
@@ -227,27 +253,28 @@ fn hostname_with_port(hostname: &str, port: u16) -> Result<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_configuration(settings: &[(&str, &str)]) -> Configuration {
+    let conf_dir = tempfile::tempdir().unwrap();
+    let configuration = HadoopConfiguration::new(
+        Some(conf_dir.path().to_str().unwrap().to_owned()),
+        Some(
+            settings
+                .iter()
+                .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+        ),
+    )
+    .unwrap();
+    Configuration(configuration)
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         CLIENT_FAILOVER_MAX_ATTEMPTS, CLIENT_FAILOVER_SLEEP_BASE_MS, CLIENT_FAILOVER_SLEEP_MAX_MS,
-        Configuration, RM_ADDRESS, RM_CONNECT_MAX_WAIT_MS, RM_CONNECT_RETRY_INTERVAL_MS,
-        RM_HA_ENABLED, RM_HA_IDS, RM_HOSTNAME, normalize_address,
+        RM_ADDRESS, RM_CONNECT_MAX_WAIT_MS, RM_CONNECT_RETRY_INTERVAL_MS, RM_HA_ENABLED, RM_HA_IDS,
+        RM_HOSTNAME, normalize_address, test_configuration as config,
     };
-
-    const TOKEN_SERVICE_USE_IP: &str = "hadoop.security.token.service.use_ip";
-
-    fn config(settings: &[(&str, &str)]) -> Configuration {
-        Configuration::new(
-            Some("/tmp/yarn-native-missing-conf".to_owned()),
-            Some(
-                settings
-                    .iter()
-                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                    .collect(),
-            ),
-        )
-        .unwrap()
-    }
 
     #[test]
     fn resource_manager_address_uses_default_and_configured_address() {
@@ -319,12 +346,12 @@ mod tests {
     #[test]
     fn failover_settings_use_yarn_defaults_and_overrides() {
         let defaults = config(&[]);
-        assert_eq!(defaults.failover_max_attempts(), 30);
+        assert_eq!(defaults.failover_max_attempts().unwrap(), 30);
         assert_eq!(defaults.failover_sleep_base_ms(), 30_000);
         assert_eq!(defaults.failover_sleep_max_ms(), 30_000);
 
         let ha_defaults = config(&[(RM_HA_ENABLED, "true"), (RM_HA_IDS, "rm1")]);
-        assert_eq!(ha_defaults.failover_max_attempts(), 30);
+        assert_eq!(ha_defaults.failover_max_attempts().unwrap(), 30);
         assert_eq!(ha_defaults.failover_sleep_base_ms(), 30_000);
         assert_eq!(ha_defaults.failover_sleep_max_ms(), 30_000);
 
@@ -332,10 +359,12 @@ mod tests {
             (RM_CONNECT_MAX_WAIT_MS, "90000"),
             (RM_CONNECT_RETRY_INTERVAL_MS, "30000"),
         ]);
-        assert_eq!(bounded.failover_max_attempts(), 3);
+        assert_eq!(bounded.failover_max_attempts().unwrap(), 3);
         assert_eq!(bounded.failover_sleep_base_ms(), 30_000);
         assert_eq!(
-            config(&[(RM_CONNECT_MAX_WAIT_MS, "-1")]).failover_max_attempts(),
+            config(&[(RM_CONNECT_MAX_WAIT_MS, "-1")])
+                .failover_max_attempts()
+                .unwrap(),
             u32::MAX
         );
         assert_eq!(
@@ -344,8 +373,15 @@ mod tests {
                 (RM_HA_IDS, "rm1"),
                 (CLIENT_FAILOVER_MAX_ATTEMPTS, "-1"),
             ])
-            .failover_max_attempts(),
-            u32::MAX
+            .failover_max_attempts()
+            .unwrap(),
+            // -1 means not set, so the default max-wait of 15 minutes at 30s intervals applies
+            30
+        );
+        assert!(
+            config(&[(CLIENT_FAILOVER_MAX_ATTEMPTS, "-2")])
+                .failover_max_attempts()
+                .is_err()
         );
 
         let overrides = config(&[
@@ -353,36 +389,9 @@ mod tests {
             (CLIENT_FAILOVER_SLEEP_BASE_MS, "25"),
             (CLIENT_FAILOVER_SLEEP_MAX_MS, "100"),
         ]);
-        assert_eq!(overrides.failover_max_attempts(), 3);
+        assert_eq!(overrides.failover_max_attempts().unwrap(), 3);
         assert_eq!(overrides.failover_sleep_base_ms(), 25);
         assert_eq!(overrides.failover_sleep_max_ms(), 100);
-    }
-
-    #[test]
-    fn resource_manager_token_services_follow_hadoop_ip_setting() {
-        let addresses = vec!["127.0.0.1:8032".to_owned(), "127.0.0.2:8032".to_owned()];
-        assert_eq!(
-            config(&[]).rm_token_service(&addresses),
-            "127.0.0.1:8032,127.0.0.2:8032"
-        );
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).rm_token_service(&addresses),
-            "127.0.0.1:8032,127.0.0.2:8032"
-        );
-        let hostnames = vec!["rm1.example:8032".to_owned(), "rm2.example:8032".to_owned()];
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")]).rm_token_service(&hostnames),
-            "rm1.example:8032,rm2.example:8032"
-        );
-        assert_eq!(
-            config(&[]).rm_token_service(&["localhost:8032".to_owned()]),
-            "127.0.0.1:8032"
-        );
-        assert_eq!(
-            config(&[(TOKEN_SERVICE_USE_IP, "false")])
-                .rm_token_service(&["localhost:8032".to_owned()]),
-            "localhost:8032"
-        );
     }
 
     #[test]

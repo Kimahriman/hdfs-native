@@ -8,7 +8,7 @@ This project provides native Hadoop, HDFS, and YARN clients for Rust and Python.
 
 - `rust/hadoop-native/`: Hadoop-wide Rust foundations, including configuration, security, protobuf, and RPC support. This crate has no HDFS-specific APIs.
 - `rust/hdfs-native/`: Native Rust HDFS client, including NameNode, DataNode, encryption, and glob functionality. Depends on `hadoop-native`.
-- `rust/yarn-native/`: Native Rust YARN foundations, including ResourceManager configuration and RPC proxying, plus YARN protobuf definitions. Depends on `hadoop-native`.
+- `rust/yarn-native/`: Native Rust YARN client. `YarnClient` talks to the ResourceManager, with HA failover and typed `YarnError`s; configuration, RPC proxying and protobuf definitions are internal. Depends on `hadoop-native`.
 - `python/`: Python bindings, CLI, and fsspec integration. Built with maturin.
 - `docs/`: Documentation sources.
 - `wheels/`: Pre-built Python wheel files for various platforms.
