@@ -123,7 +123,7 @@ The client will attempt to read Hadoop configs `core-site.xml` and `hdfs-site.xm
 
 - `fs.defaultFS` - Client::default() support
 - `fs.permissions.umask-mode` - Umask that `mkdirs` and `create` apply to new directories and files, in octal or symbolic form. Defaults to `022`. The deprecated `dfs.umaskmode` is used when it is not set
-- `dfs.blocksize` - Block size of new files that `WriteOptions` leaves unset, in bytes or with a binary prefix such as `128m`. The deprecated `dfs.block.size` is used when it is not set. Without either, the NameNode's default is used
+- `dfs.blocksize` - Block size of new files that `WriteOptions` leaves unset, in bytes or with a size suffix such as `128m`. The deprecated `dfs.block.size` is used when it is not set. Without either, the NameNode's default is used
 - `dfs.replication` - Replication of new files that `WriteOptions` leaves unset. Without it, the NameNode's default is used
 - `hadoop.security.authentication` - Enables Kerberos
 - `dfs.ha.namenodes` - name service support

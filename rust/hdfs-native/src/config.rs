@@ -34,7 +34,7 @@ const DEFAULT_UMASK: u32 = 0o022;
 const DFS_BLOCK_SIZE: &str = "dfs.blocksize";
 const DFS_BLOCK_SIZE_DEPRECATED: &str = "dfs.block.size";
 const DFS_REPLICATION: &str = "dfs.replication";
-const BINARY_PREFIXES: &str = "kmgtpe";
+const SIZE_SUFFIXES: &str = "kmgtpe";
 
 #[cfg(feature = "kms")]
 pub(crate) const HADOOP_SECURITY_KEY_PROVIDER_PATH: &str = "hadoop.security.key.provider.path";
@@ -290,15 +290,15 @@ fn parse_umask(value: &str) -> Option<u32> {
 }
 
 /// Parses a size like Hadoop's `TraditionalBinaryPrefix.string2long`: an integer with an
-/// optional binary prefix `k`, `m`, `g`, `t`, `p` or `e` in either case, such as `128m`.
+/// optional suffix `k`, `m`, `g`, `t`, `p` or `e` in either case, such as `128m`.
 fn parse_bytes(value: &str) -> Option<u64> {
     let value = value.trim_ascii();
-    let prefix = value.chars().last()?;
-    let (number, power) = if prefix.is_ascii_digit() {
+    let suffix = value.chars().last()?;
+    let (number, power) = if suffix.is_ascii_digit() {
         (value, 0)
     } else {
-        let power = BINARY_PREFIXES.find(prefix.to_ascii_lowercase())? + 1;
-        (&value[..value.len() - prefix.len_utf8()], power)
+        let power = SIZE_SUFFIXES.find(suffix.to_ascii_lowercase())? + 1;
+        (&value[..value.len() - suffix.len_utf8()], power)
     };
     let bytes = number.parse::<i64>().ok()?.checked_mul(1 << (10 * power))?;
     u64::try_from(bytes).ok()
