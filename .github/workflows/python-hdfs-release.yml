@@ -1,0 +1,144 @@
+name: python-hdfs-release
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - 'hdfs-v*'
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_MANIFEST: python/hdfs-native/Cargo.toml
+
+jobs:
+  validate-release-tag:
+    name: Validate HDFS Python release tag
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare tag with Rust and Python metadata
+        run: |
+          python_version=$(awk -F '"' '/^version[[:space:]]*=/ {print $2; exit}' "$PYTHON_MANIFEST")
+          rust_version=$(awk -F '"' '/^version[[:space:]]*=/ {print $2; exit}' rust/hdfs-native/Cargo.toml)
+          if [[ -z "$python_version" || "$python_version" != "$rust_version" ]]; then
+            echo "Python has version $python_version, but hdfs-native has version $rust_version."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" != "hdfs-v${python_version}" ]]; then
+            echo "Python metadata has version $python_version, but got tag $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+  wheels:
+    name: HDFS Python wheels (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64
+            container: quay.io/pypa/manylinux2014_x86_64
+            artifact: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+            container: quay.io/pypa/manylinux2014_aarch64
+            artifact: linux-aarch64
+          - runner: macos-latest
+            target: x86_64
+            artifact: macos-x86_64
+          - runner: macos-latest
+            target: aarch64
+            artifact: macos-aarch64
+          - runner: windows-latest
+            artifact: windows
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Python 3.11
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install Python 3.14 free-threaded
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v6
+        with:
+          python-version: 3.14t
+
+      - name: Install Python 3.15 free-threaded
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v6
+        with:
+          python-version: 3.15t
+
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          container: ${{ matrix.container || 'off' }}
+          args: --release --out dist --find-interpreter --manifest-path ${{ env.PYTHON_MANIFEST }}
+          sccache: 'true'
+
+      - name: Build wheels for Python 3.14t
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          container: ${{ matrix.container || 'off' }}
+          args: --release --out dist --interpreter python3.14t --manifest-path ${{ env.PYTHON_MANIFEST }}
+          sccache: 'true'
+
+      - name: Build wheels for Python 3.15 abi3t
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          container: ${{ matrix.container || 'off' }}
+          args: --release --out dist --interpreter python3.15t --manifest-path ${{ env.PYTHON_MANIFEST }}
+          sccache: 'true'
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.artifact }}
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    name: HDFS Python source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path ${{ env.PYTHON_MANIFEST }}
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: Publish hdfs-native to PyPI
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    needs: [validate-release-tag, wheels, sdist]
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: wheels
+          pattern: wheels-*
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@v7
+      - name: Publish to PyPI
+        run: uv publish --trusted-publishing always 'wheels/*'

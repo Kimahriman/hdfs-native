@@ -3165,6 +3165,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "yarn-native-python"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "pyo3",
+ "yarn-native",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

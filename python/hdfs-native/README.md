@@ -75,12 +75,10 @@ brew install krb5
 ```
 
 ## Running tests
-The same requirements apply as the Rust tests, requiring Java, Maven, Hadoop, and Kerberos tools to be on your path. Then you can:
+The same requirements apply as the Rust tests, requiring Java, Maven, Hadoop, and Kerberos tools to be on your path. From the repository root, install the package and its test dependencies into the shared uv environment.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip3 install maturin
-maturin develop -E devel
-pytest
+uv sync --locked --package hdfs-native
+cd python/hdfs-native
+uv run --no-sync pytest
 ```

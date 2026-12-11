@@ -18,7 +18,7 @@ priority = 0
 id = "python-sync"
 name = "sync python check environment"
 language = "system"
-entry = "uv sync --locked --project python --no-install-project"
+entry = "uv sync --locked --all-packages --no-install-workspace --inexact"
 types_or = ["python", "pyi"]
 pass_filenames = false
 priority = 0
@@ -27,14 +27,14 @@ priority = 0
 id = "ruff-check"
 name = "ruff check"
 language = "system"
-entry = "uv run --project python --no-sync ruff check --fix --force-exclude"
+entry = "uv run --no-sync ruff check --fix --force-exclude"
 types_or = ["python", "pyi"]
 priority = 1
 
 [[repos.hooks]]
 id = "ruff-format"
 name = "ruff format"
-entry = "uv run --project python --no-sync ruff format --force-exclude"
+entry = "uv run --no-sync ruff format --force-exclude"
 language = "system"
 types_or = ["python", "pyi"]
 priority = 2
@@ -43,6 +43,16 @@ priority = 2
 id = "ty-check"
 name = "ty check"
 language = "system"
-entry = "uv run --project python --no-sync ty check --error-on-warning --force-exclude"
+entry = "uv run --no-sync ty check --project python/hdfs-native --error-on-warning --force-exclude"
+types_or = ["python", "pyi"]
+exclude = "^python/yarn-native/"
+priority = 3
+
+[[repos.hooks]]
+id = "ty-check-yarn"
+name = "ty check (yarn-native)"
+language = "system"
+entry = "uv run --no-sync ty check --project python/yarn-native --error-on-warning --force-exclude"
+files = "^python/yarn-native/"
 types_or = ["python", "pyi"]
 priority = 3
