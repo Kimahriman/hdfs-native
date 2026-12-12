@@ -23,7 +23,7 @@ mod test {
     #[serial]
     async fn test_basic_hdfs_operations() {
         let _ = env_logger::builder().is_test(true).try_init();
-        let _dfs = MiniDfs::default();
+        let dfs = MiniDfs::default();
         let client = ClientBuilder::new().build().unwrap();
 
         assert!(
@@ -36,6 +36,7 @@ mod test {
         test_basic_hdfs_suite(&client).await.unwrap();
         assert_security_enabled_client_fallback().await;
         test_umask().await.unwrap();
+        test_block_size_and_replication(&dfs.url).await.unwrap();
     }
 
     async fn test_umask() -> Result<()> {
@@ -73,6 +74,40 @@ mod test {
         assert_eq!(permission("/umask/acl/dir").await?, 0o755);
 
         client.delete("/umask", true).await?;
+        Ok(())
+    }
+
+    async fn test_block_size_and_replication(url: &str) -> Result<()> {
+        let empty_conf_dir = tempfile::tempdir()?;
+        let no_config_client = ClientBuilder::new()
+            .with_url(url)
+            .with_config_dir(empty_conf_dir.path().to_str().unwrap())
+            .build()?;
+        let config_client = ClientBuilder::new()
+            .with_config([("dfs.blocksize", "32m"), ("dfs.replication", "1")])
+            .build()?;
+        let created = async |client: &Client, path: &str, options: WriteOptions| {
+            client.create(path, options).await?.close().await?;
+            let status = client.get_file_info(path).await?;
+            Ok::<_, HdfsError>((status.blocksize, status.replication))
+        };
+
+        // MiniDFS sets the NameNode's block size to 16 MiB. Java's default is 128 MiB.
+        assert_eq!(
+            created(&no_config_client, "/create/server", WriteOptions::default()).await?,
+            (Some(16 << 20), Some(3))
+        );
+        assert_eq!(
+            created(&config_client, "/create/config", WriteOptions::default()).await?,
+            (Some(32 << 20), Some(1))
+        );
+        let options = WriteOptions::default().block_size(8 << 20).replication(2);
+        assert_eq!(
+            created(&config_client, "/create/options", options).await?,
+            (Some(8 << 20), Some(2))
+        );
+
+        config_client.delete("/create", true).await?;
         Ok(())
     }
 
