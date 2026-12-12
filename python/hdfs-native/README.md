@@ -38,7 +38,7 @@ There is a built-in CLI `hdfsn` that implements most of the behavior of `hdfs df
 
 ### Install CLI with UV
 ```bash
-uv tool install hdfs-ntaive
+uv tool install hdfs-native
 ```
 
 ### Auto-complete support

@@ -168,11 +168,11 @@ cargo build
 
 The Rust implementation is split into three crates:
 
-- `rust/hadoop-native` contains reusable Hadoop configuration, common protobuf,
+- [`rust/hadoop-native`](rust/hadoop-native/README.md) contains reusable Hadoop configuration, common protobuf,
   authentication, and IPC/RPC functionality.
 - `rust/hdfs-native` contains the HDFS client, NameNode/DataNode protocols,
   glob handling, erasure coding, and filesystem APIs.
-- `rust/yarn-native` contains YARN configuration, ResourceManager RPC proxying,
+- [`rust/yarn-native`](rust/yarn-native/README.md) contains YARN configuration, ResourceManager RPC proxying,
   and YARN protocol definitions.
 
 For Kerberos authentication to a YARN ResourceManager, configure `yarn.resourcemanager.principal`. This accepts a full principal or a principal with `_HOST` in its hostname component.
