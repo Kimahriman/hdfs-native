@@ -4,9 +4,8 @@
 //! blocking operations outside a Tokio async context.
 
 use std::future::Future;
-use std::sync::Arc;
 
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 
 use crate::client::{self, ClientOptions, IORuntime, client_options_methods};
 use crate::ids::{ApplicationAttemptId, ApplicationId, ContainerId};
@@ -33,8 +32,8 @@ impl YarnClientBuilder {
 
     /// Load configuration and create the blocking client.
     pub fn build(mut self) -> Result<YarnClient> {
-        let rt = Arc::new(Runtime::new()?);
-        self.options.runtime = IORuntime::from(rt.handle().clone()).into();
+        self.options.runtime = IORuntime::Runtime(Runtime::new()?).into();
+        let rt = self.options.runtime.get_handle();
         let inner = client::YarnClient::build(self.options.build_context_sync()?)?;
         Ok(YarnClient { inner, rt })
     }
@@ -44,7 +43,7 @@ impl YarnClientBuilder {
 #[derive(Clone, Debug)]
 pub struct YarnClient {
     inner: client::YarnClient,
-    rt: Arc<Runtime>,
+    rt: Handle,
 }
 
 impl YarnClient {
@@ -192,5 +191,27 @@ impl YarnClient {
     /// Cancel a ResourceManager delegation token so it can no longer be used.
     pub fn cancel_delegation_token(&self, token: &Token) -> Result<()> {
         self.block_on(self.inner.cancel_delegation_token(token))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_last_clone_inside_tokio() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let client = YarnClientBuilder::new()
+            .with_config_dir(config_dir.path().to_string_lossy())
+            .with_config([("yarn.resourcemanager.address", "127.0.0.1:8032")])
+            .build()
+            .unwrap();
+        let last = client.clone();
+        drop(client);
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async move { drop(last) });
     }
 }
