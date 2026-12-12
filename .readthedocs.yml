@@ -14,7 +14,7 @@ build:
 
 # Build documentation in the "docs/" directory with Sphinx
 sphinx:
-  configuration: python/docs/source/conf.py
+  configuration: python/hdfs-native/docs/source/conf.py
 
 # Optionally build your docs in additional formats such as PDF and ePub
 # formats:
@@ -28,6 +28,6 @@ python:
   install:
     - method: uv
       command: sync
-      path: python
+      path: python/hdfs-native
       groups:
         - docs

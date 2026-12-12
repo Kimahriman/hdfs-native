@@ -8,6 +8,7 @@ use yarn_native::{
     ids::ApplicationId,
     miniyarn::{MiniYarn, YarnFeatures},
     records::{ApplicationState, ApplicationSubmissionContext},
+    sync,
 };
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -55,6 +56,29 @@ fn cluster_information() {
             "default"
         );
     });
+}
+
+#[test]
+fn sync_application_lifecycle() {
+    let cluster = MiniYarn::new().expect("failed to start MiniYARNCluster");
+    let conf_dir = tempfile::tempdir().unwrap();
+    let client = sync::YarnClientBuilder::new()
+        .with_config_dir(conf_dir.path().to_string_lossy())
+        .with_config(cluster.client_config())
+        .build()
+        .unwrap();
+
+    let application_id = client.create_application().unwrap().application_id;
+    let mut context = ApplicationSubmissionContext::new(application_id, "sync-lifecycle");
+    context.unmanaged_am = true;
+    assert_eq!(client.submit_application(context).unwrap(), application_id);
+
+    let cloned = client.clone();
+    drop(client);
+    let report = cloned.get_application_report(application_id).unwrap();
+    assert_eq!(report.application_id, application_id);
+    assert_eq!(report.name, "sync-lifecycle");
+    cloned.kill_application(application_id, None).unwrap();
 }
 
 #[test]

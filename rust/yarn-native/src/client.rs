@@ -138,6 +138,11 @@ pub(crate) struct ClientContext {
 }
 
 impl ClientOptions {
+    pub(crate) fn build_context_sync(mut self) -> Result<ClientContext> {
+        let config = Configuration::new(self.config_dir.take(), self.config.take())?;
+        self.build_context_with_config(config)
+    }
+
     pub(crate) async fn build_context(mut self) -> Result<ClientContext> {
         let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
         self.build_context_with_config(config)
@@ -177,16 +182,9 @@ macro_rules! client_options_methods {
             self
         }
 
-        /// Set the configration directory path to read from. The provided path will override the one provided by environment variable.
+        /// Set the configuration directory path to read from, overriding the environment.
         pub fn with_config_dir(mut self, config_dir: impl Into<String>) -> Self {
             self.options.config_dir = Some(config_dir.into());
-            self
-        }
-
-        /// Use a dedicated tokio runtime for spawned tasks and IO operations. Can either take ownership of a whole [Runtime](tokio::runtime::Runtime)
-        /// or take a [Handle](tokio::runtime::Handle) to an externally owned runtime.
-        pub fn with_io_runtime(mut self, runtime: impl Into<$crate::client::IORuntime>) -> Self {
-            self.options.runtime = $crate::client::RuntimeHolder::from(runtime.into());
             self
         }
 
@@ -215,6 +213,8 @@ macro_rules! client_options_methods {
         }
     };
 }
+
+pub(crate) use client_options_methods;
 
 /// Builds a new [YarnClient] instance. By default, configs will be loaded from the default config directories with the following precedence:
 /// - If `HADOOP_CONF_DIR` environment variable is defined, configs will be loaded from `${HADOOP_CONF_DIR}/{core,yarn}-site.xml`
@@ -258,6 +258,13 @@ impl YarnClientBuilder {
     }
 
     client_options_methods!();
+
+    /// Use a dedicated Tokio runtime for spawned tasks and I/O operations.
+    /// Accepts an owned [Runtime] or a [Handle] to an externally owned runtime.
+    pub fn with_io_runtime(mut self, runtime: impl Into<IORuntime>) -> Self {
+        self.options.runtime = runtime.into().into();
+        self
+    }
 
     /// Create a [YarnClient] from within a Tokio runtime. Configuration loading and hostname
     /// resolution run on the blocking pool.
@@ -323,7 +330,7 @@ pub struct YarnClient {
 }
 
 impl YarnClient {
-    fn build(context: ClientContext) -> Result<Self> {
+    pub(crate) fn build(context: ClientContext) -> Result<Self> {
         let proxy = YarnProxy::new(
             Arc::clone(&context.config),
             RpcProtocol::application_client_auto(),

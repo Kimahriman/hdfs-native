@@ -1,0 +1,42 @@
+name: rust-hdfs-release
+
+on:
+  push:
+    tags:
+      - 'hdfs-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  validate-release-tag:
+    name: Validate hdfs-native release tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare tag with Cargo metadata
+        run: |
+          version=$(awk -F '"' '/^version[[:space:]]*=/ {print $2; exit}' rust/hdfs-native/Cargo.toml)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "hdfs-v${version}" ]]; then
+            echo "Cargo metadata has version $version, but got tag $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+  release:
+    name: Publish hdfs-native to crates.io
+    runs-on: ubuntu-latest
+    needs: validate-release-tag
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish to crates.io
+        run: cargo publish -p hdfs-native
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

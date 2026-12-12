@@ -9,7 +9,8 @@ This project provides native Hadoop, HDFS, and YARN clients for Rust and Python.
 - `rust/hadoop-native/`: Hadoop-wide Rust foundations, including configuration, security, protobuf, and RPC support. This crate has no HDFS-specific APIs.
 - `rust/hdfs-native/`: Native Rust HDFS client, including NameNode, DataNode, encryption, and glob functionality. Depends on `hadoop-native`.
 - `rust/yarn-native/`: Native Rust YARN client. `YarnClient` talks to the ResourceManager, with HA failover and typed `YarnError`s; configuration, RPC proxying and protobuf definitions are internal. Depends on `hadoop-native`.
-- `python/`: Python bindings, CLI, and fsspec integration. Built with maturin.
+- `python/hdfs-native/`: HDFS Python bindings, CLI, and fsspec integration. Built with maturin.
+- `python/yarn-native/`: Synchronous YARN Python bindings. Built with maturin.
 - `docs/`: Documentation sources.
 - `wheels/`: Pre-built Python wheel files for various platforms.
 
@@ -34,21 +35,21 @@ This project provides native Hadoop, HDFS, and YARN clients for Rust and Python.
 - Pass a Criterion filter after `--` to select a subset. For example, `cargo bench -p hdfs-native --features benchmark --bench io -- write` runs the `write` and `write-ec` groups.
 
 ### Python
-- Use the Python venv at `python/.venv` for building and running tests.
-- Build Python wheels with `maturin build` (see `python/README.md` for details). Include `-E devel` to install development tools.
-- Run Python tests with `pytest` in the `python/` directory.
-- Install Sphinx dependencies with `uv sync --group dev --group docs`, then build HTML docs with `python/.venv/bin/sphinx-build -b html python/docs/source python/docs/build/html`.
+- Use the repository's uv workspace and shared `.venv`. Run `uv sync --locked --all-packages` from the repository root to install both Python packages and their development tools.
+- Run `uv run --no-sync maturin build` and `uv run --no-sync pytest` from the relevant package directory. See the package README for test setup.
+- From `python/hdfs-native`, install Sphinx dependencies with `uv sync --locked --package hdfs-native --group docs`, then build HTML docs with `uv run --no-sync sphinx-build -b html docs/source docs/build/html`.
 - Write public Python function and method docstrings in Google style. Include
   `Args`, `Returns`, and `Raises` sections when applicable. Sphinx Napoleon is
-  enabled in `python/docs/source/conf.py` to parse Google-style docstrings.
+  enabled in `python/hdfs-native/docs/source/conf.py` to parse Google-style docstrings.
 
 ## Agents and Automation
 
 - Agents can automate builds, tests, and packaging for both Rust and Python.
 - Use CI/CD to ensure code quality and cross-platform compatibility.
 - Rust releases are independent: pushing `hadoop-v<version>` publishes `hadoop-native`, `hdfs-v<version>` publishes `hdfs-native`, and `yarn-v<version>` publishes `yarn-native`.
-- An `hdfs-v<version>` tag also publishes the Python package. Its version must match `hdfs-native`.
-- See `README.md` and `python/README.md` for more detailed instructions.
+- An `hdfs-v<version>` or `yarn-v<version>` tag also publishes the corresponding Python package. Its version must match the Rust crate.
+- Each crates.io and PyPI Trusted Publisher uses the filename of its package's `*-release.yml` workflow under `.github/workflows/`.
+- See `README.md` and the package READMEs for more detailed instructions.
 
 ## Contribution Guidelines
 
@@ -59,4 +60,5 @@ This project provides native Hadoop, HDFS, and YARN clients for Rust and Python.
 ## Additional Resources
 
 - [README.md](./README.md): Main project overview and usage.
-- [python/README.md](./python/README.md): Python-specific instructions.
+- [HDFS Python README](./python/hdfs-native/README.md): HDFS Python development instructions.
+- [YARN Python README](./python/yarn-native/README.md): YARN Python development instructions.
