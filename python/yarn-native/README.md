@@ -37,6 +37,25 @@ waiting. IDs are Hadoop-formatted strings such as
 `application_1700000000000_0042`. Catch specific server errors such as
 `ApplicationNotFound` from `yarn_native.error`.
 
+## Command-line interface
+
+The package installs `yarnn`. It uses the same Hadoop configuration discovery as
+`YarnClient`. To select a configuration directory, put `--config-dir DIR` before
+the command group. Use `yarnn --help` or `yarnn app list --help` for usage.
+
+| Command | Usage after `yarnn` |
+| --- | --- |
+| `application` or `app` | `list [--state STATE] [--type TYPE] [--queue QUEUE] [--user USER] [--tag TAG] [--limit N]`, `status APP_ID`, `kill APP_ID [--diagnostics MESSAGE]`, `change-queue APP_ID QUEUE`, `update-priority APP_ID PRIORITY` |
+| `applicationattempt` or `appattempt` | `list APP_ID`, `status ATTEMPT_ID`, `fail ATTEMPT_ID` |
+| `container` | `list ATTEMPT_ID`, `status CONTAINER_ID`, `signal CONTAINER_ID SIGNAL` |
+| `node` | `list [--state STATE]`, `status HOST:PORT` |
+| `queue` | `status QUEUE` |
+| `cluster` | `metrics` |
+
+List filters can be repeated, for example `yarnn app list --state RUNNING
+--state ACCEPTED`. Container signals are `OUTPUT_THREAD_DUMP`,
+`GRACEFUL_SHUTDOWN`, and `FORCEFUL_SHUTDOWN`.
+
 ## Tests
 
 From the repository root, install the package and its test dependencies into
