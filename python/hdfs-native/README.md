@@ -33,6 +33,28 @@ client = Client(
 provided. A keytab without an explicit cache uses a native in-memory cache.
 The same arguments are available on `AsyncClient`.
 
+## Delegation tokens
+
+Use a Kerberos-authenticated client to request delegation tokens on a secure
+cluster. HDFS can issue one token per NameNode service the client uses.
+
+```python
+from hdfs_native import Token
+
+tokens = client.get_delegation_tokens("renewer")
+Token.write_token_file("hdfs.tokens", tokens)
+loaded_tokens = Token.read_token_file("hdfs.tokens")
+```
+
+The file uses Hadoop's Writable credentials format by default. Pass
+`format="protobuf"` to write Protobuf. Set `HADOOP_TOKEN_FILE_LOCATION` to the
+file's path before creating a client that should authenticate with those tokens.
+
+The designated renewer can call `client.renew_delegation_token(token)` to get the
+new expiry time in milliseconds since the Unix epoch. An authorized user can
+revoke a token with `client.cancel_delegation_token(token)`. `AsyncClient`
+provides the same three client methods as coroutines.
+
 ## CLI
 There is a built-in CLI `hdfsn` that implements most of the behavior of `hdfs dfs` but with a more bash-like syntax. The easiest way to use the CLI is with UV.
 

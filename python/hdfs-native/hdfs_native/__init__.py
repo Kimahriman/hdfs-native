@@ -12,6 +12,7 @@ from ._internal import (
     ContentSummary,
     FileStatus,
     RawClient,
+    Token,
     WriteOptions,
 )
 
@@ -35,6 +36,7 @@ __all__ = [
     "FileReader",
     "FileStatus",
     "FileWriter",
+    "Token",
     "WriteOptions",
 ]
 
@@ -519,6 +521,50 @@ class Client:
             The ACL status.
         """
         return self.inner.get_acl_status(path)
+
+    def get_delegation_tokens(self, renewer: str) -> list[Token]:
+        """Get a delegation token from each NameNode service this client uses.
+
+        Secure NameNodes require Kerberos authentication to issue tokens.
+
+        Args:
+            renewer: User authorized to renew the tokens.
+
+        Returns:
+            Tokens issued by the name services. The list can be empty if no
+            service issues a token.
+
+        Raises:
+            HdfsError: If a NameNode rejects the request.
+        """
+        return self.inner.get_delegation_tokens(renewer)
+
+    def renew_delegation_token(self, token: Token) -> int:
+        """Extend a delegation token's lifetime as its designated renewer.
+
+        Args:
+            token: Delegation token issued by a name service this client uses.
+
+        Returns:
+            The new expiry time in milliseconds since the Unix epoch.
+
+        Raises:
+            InvalidArgument: If the token kind or service does not match this client.
+            HdfsError: If the NameNode rejects the renewal.
+        """
+        return self.inner.renew_delegation_token(token)
+
+    def cancel_delegation_token(self, token: Token) -> None:
+        """Cancel a delegation token.
+
+        Args:
+            token: Delegation token issued by a name service this client uses.
+
+        Raises:
+            InvalidArgument: If the token kind or service does not match this client.
+            HdfsError: If the NameNode rejects the cancellation.
+        """
+        return self.inner.cancel_delegation_token(token)
 
     def check_access(self, path: str, mode: "FsAction") -> None:
         """
@@ -1021,6 +1067,50 @@ class AsyncClient:
             The ACL status.
         """
         return await self.inner.get_acl_status(path)
+
+    async def get_delegation_tokens(self, renewer: str) -> list[Token]:
+        """Get a delegation token from each NameNode service this client uses.
+
+        Secure NameNodes require Kerberos authentication to issue tokens.
+
+        Args:
+            renewer: User authorized to renew the tokens.
+
+        Returns:
+            Tokens issued by the name services. The list can be empty if no
+            service issues a token.
+
+        Raises:
+            HdfsError: If a NameNode rejects the request.
+        """
+        return await self.inner.get_delegation_tokens(renewer)
+
+    async def renew_delegation_token(self, token: Token) -> int:
+        """Extend a delegation token's lifetime as its designated renewer.
+
+        Args:
+            token: Delegation token issued by a name service this client uses.
+
+        Returns:
+            The new expiry time in milliseconds since the Unix epoch.
+
+        Raises:
+            InvalidArgument: If the token kind or service does not match this client.
+            HdfsError: If the NameNode rejects the renewal.
+        """
+        return await self.inner.renew_delegation_token(token)
+
+    async def cancel_delegation_token(self, token: Token) -> None:
+        """Cancel a delegation token.
+
+        Args:
+            token: Delegation token issued by a name service this client uses.
+
+        Raises:
+            InvalidArgument: If the token kind or service does not match this client.
+            HdfsError: If the NameNode rejects the cancellation.
+        """
+        return await self.inner.cancel_delegation_token(token)
 
     async def check_access(self, path: str, mode: "FsAction") -> None:
         """
