@@ -24,7 +24,7 @@ use crate::config::Configuration;
 use crate::proto::common;
 use crate::proto::common::rpc_response_header_proto::RpcStatusProto;
 use crate::security::sasl::{
-    SaslReader, SaslWriter, needs_sasl, negotiate_sasl_session, resolve_token,
+    AuthMethod, SaslReader, SaslWriter, needs_sasl, negotiate_sasl_session, resolve_token,
 };
 use crate::security::user::{Token, UserInfo};
 use crate::security::{KerberosEndpoint, KerberosServerPrincipal};
@@ -181,6 +181,7 @@ pub struct RpcConnection<C: RpcAlignmentContext> {
     protocol: String,
     client_id: Vec<u8>,
     user_info: UserInfo,
+    auth_method: AuthMethod,
     next_call_id: AtomicI32,
     alignment_context: Option<Arc<Mutex<C>>>,
     call_map: Arc<Mutex<CallMap>>,
@@ -335,7 +336,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
 
         // Apply the RPC timeout to the SASL negotiation, so connecting fails if the server stops
         // responding
-        let (user_info, reader, writer) = match rpc_timeout {
+        let (user_info, reader, writer, auth_method) = match rpc_timeout {
             Some(timeout) => {
                 let timed_negotiation = {
                     let _runtime = handle.enter();
@@ -360,6 +361,7 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
             protocol: options.protocol.to_owned(),
             client_id,
             user_info,
+            auth_method,
             next_call_id,
             alignment_context,
             call_map,
@@ -455,6 +457,11 @@ impl<C: RpcAlignmentContext> RpcConnection<C> {
 
         debug!("Connection context: {:?}", context);
         context
+    }
+
+    /// Whether this connection completed Kerberos authentication.
+    pub fn is_kerberos_authenticated(&self) -> bool {
+        self.auth_method == AuthMethod::Kerberos
     }
 
     pub fn is_alive(&self) -> bool {
@@ -804,6 +811,7 @@ mod tests {
                 real_user: Some("real-user".to_owned()),
                 effective_user: Some("alice".to_owned()),
             },
+            auth_method: super::AuthMethod::Simple,
             next_call_id: AtomicI32::new(0),
             alignment_context: None,
             call_map: Arc::new(Mutex::new(CallMap::Open(HashMap::new()))),
@@ -1115,7 +1123,7 @@ mod tests {
                 "EXAMPLE_TOKEN",
                 "example",
             );
-            let (user, _, _) = super::negotiate_sasl_session(
+            let (user, _, _, method) = super::negotiate_sasl_session(
                 stream,
                 &config,
                 Some("alice".into()),
@@ -1129,6 +1137,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(user.effective_user.as_deref(), Some("alice"));
+            assert_eq!(method, super::AuthMethod::Simple);
         });
     }
 

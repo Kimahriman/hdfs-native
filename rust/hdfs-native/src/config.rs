@@ -66,6 +66,42 @@ impl Configuration {
         ))
     }
 
+    pub(crate) fn namespace_guard(&self) -> Result<Option<(&str, &str)>> {
+        let (anchor, pool) = match (
+            self.get("hdfs-native.namespace.anchor"),
+            self.get("hdfs-native.namespace.block-pool-id"),
+        ) {
+            (None, None) => return Ok(None),
+            (Some(anchor), Some(pool)) => (anchor, pool),
+            _ => {
+                return Err(HdfsError::NamespaceIdentity(
+                    "incomplete guard configuration",
+                ));
+            }
+        };
+        if self.get("hadoop.security.authentication") != Some("kerberos") {
+            return Err(HdfsError::NamespaceIdentity("Kerberos is required"));
+        }
+        let valid_path = anchor.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|part| {
+                !matches!(part, "" | "." | ".." | ".reserved" | ".snapshot")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            })
+        });
+        if !valid_path
+            || !pool.starts_with("BP-")
+            || !(4..=256).contains(&pool.len())
+            || !pool
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(HdfsError::NamespaceIdentity("invalid guard configuration"));
+        }
+        Ok(Some((anchor, pool)))
+    }
+
     pub(crate) fn data_transfer_protection_enabled(&self) -> bool {
         self.get(DFS_DATA_TRANSFER_PROTECTION).is_some()
     }
@@ -321,6 +357,51 @@ mod tests {
         DFS_CLIENT_WRITE_REPLACE_DATANODE_ON_FAILURE_BEST_EFFORT_KEY, DFS_REPLICATION,
         DFS_UMASKMODE, FS_PERMISSIONS_UMASK_MODE, VIEWFS_MOUNTTABLE_PREFIX,
     };
+
+    #[test]
+    fn namespace_guard_requires_complete_valid_kerberos_configuration() {
+        let conf_dir = tempfile::tempdir().unwrap();
+        let config = |entries: &[(&str, &str)]| {
+            Configuration::new(
+                Some(conf_dir.path().to_str().unwrap().to_owned()),
+                Some(
+                    entries
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            )
+            .unwrap()
+        };
+        let anchor = "hdfs-native.namespace.anchor";
+        let pool = "hdfs-native.namespace.block-pool-id";
+        let auth = "hadoop.security.authentication";
+        assert_eq!(config(&[]).namespace_guard().unwrap(), None);
+        assert!(config(&[(anchor, "/anchor")]).namespace_guard().is_err());
+        assert!(
+            config(&[(anchor, "/anchor"), (pool, "BP-test")])
+                .namespace_guard()
+                .is_err()
+        );
+        for path in ["/", "relative", "/a/../b", "/.reserved/a", "/a/.snapshot/b"] {
+            assert!(
+                config(&[(anchor, path), (pool, "BP-test"), (auth, "kerberos")])
+                    .namespace_guard()
+                    .is_err()
+            );
+        }
+        assert!(
+            config(&[(anchor, "/anchor"), (pool, "invalid"), (auth, "kerberos")])
+                .namespace_guard()
+                .is_err()
+        );
+        assert_eq!(
+            config(&[(anchor, "/anchor"), (pool, "BP-test"), (auth, "kerberos")])
+                .namespace_guard()
+                .unwrap(),
+            Some(("/anchor", "BP-test"))
+        );
+    }
 
     #[test]
     fn reads_hdfs_mount_and_write_policy_settings() {

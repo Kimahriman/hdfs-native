@@ -85,7 +85,7 @@ pub(crate) async fn negotiate_sasl_session(
     sasl: bool,
     handle: Handle,
     kerberos_endpoint: Option<KerberosEndpoint>,
-) -> Result<(UserInfo, SaslReader, SaslWriter)> {
+) -> Result<(UserInfo, SaslReader, SaslWriter, AuthMethod)> {
     let (reader, writer) = stream.into_split();
     let mut reader = SaslReader::new(reader);
     let mut writer = SaslWriter::new(writer);
@@ -103,7 +103,12 @@ pub(crate) async fn negotiate_sasl_session(
         if !simple_allowed {
             return Err(simple_refused());
         }
-        return Ok((User::get_simple_user(effective_user), reader, writer));
+        return Ok((
+            User::get_simple_user(effective_user),
+            reader,
+            writer,
+            AuthMethod::Simple,
+        ));
     }
 
     let rpc_sasl = RpcSaslProto {
@@ -115,6 +120,7 @@ pub(crate) async fn negotiate_sasl_session(
 
     let mut done = false;
     let mut negotiated = false;
+    let mut auth_method = AuthMethod::Simple;
     let mut session: Option<Box<dyn RpcSaslSession>> = None;
     while !done {
         let mut response: Option<RpcSaslProto> = None;
@@ -151,6 +157,9 @@ pub(crate) async fn negotiate_sasl_session(
                     )
                 })
                 .await?;
+                auth_method = AuthMethod::parse(&selected_auth.method).ok_or_else(|| {
+                    HdfsError::SASLError("Invalid selected authentication method".to_string())
+                })?;
                 session = selected_session;
                 if session.is_none() && !simple_allowed {
                     return Err(simple_refused());
@@ -248,7 +257,7 @@ pub(crate) async fn negotiate_sasl_session(
         reader.set_session(Arc::clone(&session));
         writer.set_session(session);
     }
-    Ok((user_info, reader, writer))
+    Ok((user_info, reader, writer, auth_method))
 }
 
 fn allows_simple(

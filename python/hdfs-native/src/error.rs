@@ -10,6 +10,7 @@ create_exception!(_internal, InvalidArgument, HdfsError);
 create_exception!(_internal, UrlParseError, HdfsError);
 create_exception!(_internal, OperationFailed, HdfsError);
 create_exception!(_internal, BlocksNotFound, HdfsError);
+create_exception!(_internal, NamespaceIdentity, HdfsError);
 create_exception!(_internal, TrashNotEnabled, HdfsError);
 create_exception!(_internal, UnsupportedErasureCodingPolicy, HdfsError);
 create_exception!(_internal, ErasureCodingError, HdfsError);
@@ -48,6 +49,7 @@ impl From<PythonHdfsError> for PyErr {
             RustHdfsError::UrlParseError(_) => UrlParseError::new_err(message),
             RustHdfsError::OperationFailed(_) => OperationFailed::new_err(message),
             RustHdfsError::BlocksNotFound(_) => BlocksNotFound::new_err(message),
+            RustHdfsError::NamespaceIdentity(_) => NamespaceIdentity::new_err(message),
             RustHdfsError::TrashNotEnabled => TrashNotEnabled::new_err(message),
             RustHdfsError::UnsupportedErasureCodingPolicy(_) => {
                 UnsupportedErasureCodingPolicy::new_err(message)

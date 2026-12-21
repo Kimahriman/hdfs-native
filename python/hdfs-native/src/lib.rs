@@ -26,8 +26,8 @@ mod error;
 use crate::error::{
     BlocksNotFound, ChecksumError, DataTransferError, ErasureCodingError, FatalRPCError,
     GSSAPIError, HdfsError, InternalError, InvalidArgument, InvalidPath, InvalidRPCResponse,
-    NoSASLMechanism, OperationFailed, PythonHdfsError, RPCError, SASLError, TrashNotEnabled,
-    UnsupportedErasureCodingPolicy, UrlParseError, XmlParseError,
+    NamespaceIdentity, NoSASLMechanism, OperationFailed, PythonHdfsError, RPCError, SASLError,
+    TrashNotEnabled, UnsupportedErasureCodingPolicy, UrlParseError, XmlParseError,
 };
 
 type PyHdfsResult<T> = Result<T, PythonHdfsError>;
@@ -998,6 +998,7 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SASLError", m.py().get_type::<SASLError>())?;
     m.add("GSSAPIError", m.py().get_type::<GSSAPIError>())?;
     m.add("NoSASLMechanism", m.py().get_type::<NoSASLMechanism>())?;
+    m.add("NamespaceIdentity", m.py().get_type::<NamespaceIdentity>())?;
     m.add("XmlParseError", m.py().get_type::<XmlParseError>())?;
     Ok(())
 }

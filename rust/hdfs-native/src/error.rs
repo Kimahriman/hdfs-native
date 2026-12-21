@@ -28,6 +28,8 @@ pub enum HdfsError {
     FileNotFound(String),
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    #[error("HDFS namespace identity could not be verified: {0}")]
+    NamespaceIdentity(&'static str),
     #[error("blocks not found for {0}")]
     BlocksNotFound(String),
     #[error("path is a directory: {0}")]

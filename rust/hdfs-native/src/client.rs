@@ -495,6 +495,11 @@ impl Client {
             url.clone()
         };
 
+        if config.namespace_guard()?.is_some() && resolved_url.scheme() != "hdfs" {
+            return Err(HdfsError::NamespaceIdentity(
+                "a direct HDFS namespace is required",
+            ));
+        }
         let umask = config.umask()?;
         let block_size = config.block_size()?;
         let replication = config.replication()?;
@@ -1740,6 +1745,76 @@ mod test {
         )
         .unwrap();
         Arc::new(NamenodeProtocol::new(proxy, RT.handle().clone()))
+    }
+
+    #[test]
+    fn guarded_client_rejects_unsupported_namespace_before_connecting() {
+        let conf_dir = tempfile::tempdir().unwrap();
+        let config = [
+            ("hadoop.security.authentication", "kerberos"),
+            ("hdfs-native.namespace.anchor", "/anchor"),
+            ("hdfs-native.namespace.block-pool-id", "BP-test"),
+        ];
+        let builder = || {
+            ClientBuilder::new()
+                .with_config_dir(conf_dir.path().to_str().unwrap())
+                .with_config(config)
+        };
+        assert!(matches!(
+            builder().with_url("viewfs://test").build(),
+            Err(crate::HdfsError::NamespaceIdentity(_))
+        ));
+        assert!(builder().with_url("hdfs://localhost:9000").build().is_ok());
+    }
+
+    #[cfg(feature = "integration-test")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn namespace_guard_accepts_expected_pool_and_rejects_invalid_evidence() {
+        use crate::minidfs::{DfsFeatures, MiniDfs};
+        use std::collections::HashSet;
+
+        let dfs = MiniDfs::with_features(&HashSet::from([DfsFeatures::Security, DfsFeatures::HA]));
+        let ordinary = ClientBuilder::new().with_url(&dfs.url).build().unwrap();
+        let anchor = "/namespace-guard-anchor";
+        let mut writer = ordinary
+            .create(anchor, crate::WriteOptions::default())
+            .await
+            .unwrap();
+        writer
+            .write_bytes(bytes::Bytes::from_static(b"namespace guard test"))
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+        let (link, resolved) = ordinary.mount_table.resolve(anchor);
+        let locations = link
+            .protocol
+            .get_block_locations(&resolved, 0, 1)
+            .await
+            .unwrap()
+            .locations
+            .unwrap();
+        let pool = locations.blocks.first().unwrap().b.pool_id.clone();
+        let guarded = |anchor: &str, pool: &str| {
+            ClientBuilder::new()
+                .with_url(&dfs.url)
+                .with_config([
+                    ("hdfs-native.namespace.anchor", anchor),
+                    ("hdfs-native.namespace.block-pool-id", pool),
+                ])
+                .build()
+                .unwrap()
+        };
+        assert!(guarded(anchor, &pool).get_file_info(anchor).await.is_ok());
+        for (anchor, pool) in [
+            (anchor, "BP-unexpected"),
+            ("/namespace-guard-missing", pool.as_str()),
+        ] {
+            assert!(matches!(
+                guarded(anchor, pool).get_file_info("/").await,
+                Err(crate::HdfsError::NamespaceIdentity(_))
+            ));
+        }
     }
 
     #[test]

@@ -24,6 +24,9 @@ class UrlParseError(HdfsError):
 class OperationFailed(HdfsError):
     """An HDFS operation failed."""
 
+class NamespaceIdentity(HdfsError):
+    """The configured HDFS namespace identity could not be verified."""
+
 class BlocksNotFound(HdfsError):
     """Block metadata required for a file operation could not be found."""
 

@@ -201,6 +201,15 @@ impl ProxyConnection {
                             .await
                             .map_err(|error| ProxyCallError::before_request(error.into()))?,
                         );
+                        if let Some((anchor, pool)) = self
+                            .config
+                            .namespace_guard()
+                            .map_err(ProxyCallError::before_request)?
+                        {
+                            verify_namespace(&connection, anchor, pool, &self.handle)
+                                .await
+                                .map_err(ProxyCallError::before_request)?;
+                        }
                         *cached = Some(Arc::clone(&connection));
                         connection
                     }
@@ -248,6 +257,72 @@ impl ProxyConnection {
         }
         unreachable!()
     }
+}
+
+async fn verify_namespace(
+    connection: &RpcConnection<AlignmentContext>,
+    anchor: &str,
+    pool: &str,
+    handle: &Handle,
+) -> Result<()> {
+    if !connection.is_kerberos_authenticated() {
+        return Err(HdfsError::NamespaceIdentity(
+            "Kerberos authentication is required",
+        ));
+    }
+    let request = hdfs::GetBlockLocationsRequestProto {
+        src: anchor.to_owned(),
+        offset: 0,
+        length: 1,
+    };
+    let encoded = request.encode_length_delimited_to_vec();
+    let timeout = {
+        let _runtime = handle.enter();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection.call("getBlockLocations", &encoded),
+        )
+    };
+    let response = timeout
+        .await
+        .map_err(|_| HdfsError::IOError(ErrorKind::TimedOut.into()))?
+        .map_err(|error| match error.into_error() {
+            hadoop_native::HadoopError::RPCError(ref class, _)
+            | hadoop_native::HadoopError::FatalRPCError(ref class, _)
+                if matches!(
+                    class.as_str(),
+                    "java.io.FileNotFoundException" | "org.apache.hadoop.fs.PathNotFoundException"
+                ) =>
+            {
+                HdfsError::NamespaceIdentity("identity file does not exist")
+            }
+            error => error.into(),
+        })?;
+    verify_namespace_blocks(
+        hdfs::GetBlockLocationsResponseProto::decode_length_delimited(response)?,
+        pool,
+    )
+}
+
+fn verify_namespace_blocks(
+    response: hdfs::GetBlockLocationsResponseProto,
+    pool: &str,
+) -> Result<()> {
+    let locations = response
+        .locations
+        .filter(|locations| {
+            locations.file_length > 0
+                && !locations.under_construction
+                && locations.is_last_block_complete
+                && !locations.blocks.is_empty()
+        })
+        .ok_or(HdfsError::NamespaceIdentity(
+            "identity file has no finalized blocks",
+        ))?;
+    if locations.blocks.iter().any(|block| block.b.pool_id != pool) {
+        return Err(HdfsError::NamespaceIdentity("block pool ID differs"));
+    }
+    Ok(())
 }
 
 /// The services that name delegation tokens for one NameNode.
@@ -315,6 +390,13 @@ impl NameServiceProxy {
         let host = nameservice.host_str().ok_or(HdfsError::InvalidArgument(
             "No host for name service".to_string(),
         ))?;
+
+        if config.namespace_guard()?.is_some()
+            && config.get_proxy_for_nameservice(host).is_some_and(|provider| {
+                provider != "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider"
+            }) {
+            return Err(HdfsError::NamespaceIdentity("unsupported failover proxy provider"));
+        }
 
         let (context_enabled, find_observer) = match config.get_proxy_for_nameservice(host) {
             Some("org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider") => {
@@ -448,9 +530,10 @@ impl NameServiceProxy {
 
     fn is_authentication_error(error: &HdfsError) -> bool {
         match error {
-            HdfsError::SASLError(_) | HdfsError::GSSAPIError(..) | HdfsError::NoSASLMechanism => {
-                true
-            }
+            HdfsError::NamespaceIdentity(_)
+            | HdfsError::SASLError(_)
+            | HdfsError::GSSAPIError(..)
+            | HdfsError::NoSASLMechanism => true,
             HdfsError::RPCError(exception, _) | HdfsError::FatalRPCError(exception, _) => {
                 matches!(
                     exception.as_str(),
@@ -721,8 +804,41 @@ mod tests {
     use hadoop_native::security::gssapi::GssMajorCodes;
 
     #[test]
+    fn namespace_guard_requires_finalized_blocks_from_expected_pool() {
+        fn response(pool: &str) -> hdfs::GetBlockLocationsResponseProto {
+            hdfs::GetBlockLocationsResponseProto {
+                locations: Some(hdfs::LocatedBlocksProto {
+                    file_length: 1,
+                    blocks: vec![hdfs::LocatedBlockProto {
+                        b: hdfs::ExtendedBlockProto {
+                            pool_id: pool.to_owned(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                    is_last_block_complete: true,
+                    ..Default::default()
+                }),
+            }
+        }
+        assert!(verify_namespace_blocks(response("BP-test"), "BP-test").is_ok());
+        assert!(matches!(
+            verify_namespace_blocks(response("BP-other"), "BP-test"),
+            Err(HdfsError::NamespaceIdentity(_))
+        ));
+        assert!(verify_namespace_blocks(Default::default(), "BP-test").is_err());
+        let mut unfinished = response("BP-test");
+        unfinished.locations.as_mut().unwrap().under_construction = true;
+        assert!(verify_namespace_blocks(unfinished, "BP-test").is_err());
+        let mut empty = response("BP-test");
+        empty.locations.as_mut().unwrap().blocks.clear();
+        assert!(verify_namespace_blocks(empty, "BP-test").is_err());
+    }
+
+    #[test]
     fn test_authentication_errors_are_not_failed_over() {
         let authentication_errors = [
+            HdfsError::NamespaceIdentity("block pool ID differs"),
             HdfsError::SASLError("Kerberos authentication failed".to_string()),
             HdfsError::GSSAPIError(
                 GssMajorCodes::GSS_S_FAILURE,
