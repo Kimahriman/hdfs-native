@@ -37,9 +37,14 @@ struct PendingRead {
 #[cfg(test)]
 type TestBlockStream = fn(usize, usize) -> BoxStream<'static, Result<Bytes>>;
 
+// The hook is globally accessible to the reader code but scoped to the test task,
+// so concurrent tests cannot replace one another's block stream.
+#[cfg(test)]
+tokio::task_local! {
+    static FILE_READER_FAULT_INJECTOR: TestBlockStream;
+}
+
 pub struct FileReader {
-    #[cfg(test)]
-    test_block_stream: Option<TestBlockStream>,
     protocol: Arc<NamenodeProtocol>,
     datanode_connections: Arc<DatanodeConnectionCache>,
     located_blocks: hdfs::LocatedBlocksProto,
@@ -67,8 +72,6 @@ impl FileReader {
             datanode_connections,
             located_blocks,
             ec_schema,
-            #[cfg(test)]
-            test_block_stream: None,
             position: 0,
             config,
             handle,
@@ -189,8 +192,10 @@ impl FileReader {
                     let block_start = offset - usize::min(offset, block_file_start);
                     let block_end = usize::min(offset + len, block_file_end) - block_file_start;
                     #[cfg(test)]
-                    if let Some(open) = self.test_block_stream {
-                        return Some(open(block_start, block_end - block_start));
+                    if let Ok(stream) = FILE_READER_FAULT_INJECTOR
+                        .try_with(|open| open(block_start, block_end - block_start))
+                    {
+                        return Some(stream);
                     }
                     Some(get_block_stream(
                         Arc::clone(&self.protocol),
@@ -488,7 +493,7 @@ mod reader_tests {
     use crate::namenode::proxy::NameServiceProxy;
     use tokio::io::AsyncReadExt;
 
-    fn reader(open: TestBlockStream) -> FileReader {
+    fn reader() -> FileReader {
         let dir = tempfile::tempdir().unwrap();
         let config =
             Arc::new(Configuration::new(Some(dir.path().display().to_string()), None).unwrap());
@@ -520,7 +525,6 @@ mod reader_tests {
             handle,
             None,
         );
-        reader.test_block_stream = Some(open);
         reader.set_position(1);
         reader
     }
@@ -545,88 +549,114 @@ mod reader_tests {
 
     #[tokio::test]
     async fn failed_reads_retry_from_the_original_position() {
-        let mut file = reader(interrupted);
-        assert!(
-            matches!(file.read_bytes(4).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
-        );
-        assert_eq!(file.tell(), 1);
-        let mut buf = [0; 4];
-        assert!(
-            matches!(file.read_into(&mut buf).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
-        );
-        assert_eq!(file.tell(), 1);
-        assert_eq!(file.read_bytes(2).await.unwrap(), "bc");
-        assert_eq!(file.tell(), 3);
+        FILE_READER_FAULT_INJECTOR
+            .scope(interrupted, async {
+                let mut file = reader();
+                assert!(
+                    matches!(file.read_bytes(4).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+                );
+                assert_eq!(file.tell(), 1);
+                let mut buf = [0; 4];
+                assert!(
+                    matches!(file.read_into(&mut buf).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+                );
+                assert_eq!(file.tell(), 1);
+                assert_eq!(file.read_bytes(2).await.unwrap(), "bc");
+                assert_eq!(file.tell(), 3);
+            })
+            .await;
     }
 
     #[tokio::test]
     async fn cancelled_reads_retry_from_the_original_position() {
-        let mut file = reader(|offset, len| {
-            let first = stream::iter([packet(offset, len.min(2))]);
-            if len <= 2 {
-                first.boxed()
-            } else {
-                first.chain(stream::pending()).boxed()
-            }
-        });
-        assert!(futures::poll!(Box::pin(file.read_bytes(4))).is_pending());
-        assert_eq!(file.tell(), 1);
-        let mut buf = [0; 4];
-        assert!(futures::poll!(Box::pin(file.read_into(&mut buf))).is_pending());
-        assert_eq!(&buf[..2], b"bc");
-        assert_eq!(file.tell(), 1);
-        buf.fill(0);
-        assert_eq!(file.read_into(&mut buf[..2]).await.unwrap(), 2);
-        assert_eq!(&buf[..2], b"bc");
-        assert_eq!(file.tell(), 3);
+        FILE_READER_FAULT_INJECTOR
+            .scope(
+                |offset, len| {
+                    let first = stream::iter([packet(offset, len.min(2))]);
+                    if len <= 2 {
+                        first.boxed()
+                    } else {
+                        first.chain(stream::pending()).boxed()
+                    }
+                },
+                async {
+                    let mut file = reader();
+                    assert!(futures::poll!(Box::pin(file.read_bytes(4))).is_pending());
+                    assert_eq!(file.tell(), 1);
+                    let mut buf = [0; 4];
+                    assert!(futures::poll!(Box::pin(file.read_into(&mut buf))).is_pending());
+                    assert_eq!(&buf[..2], b"bc");
+                    assert_eq!(file.tell(), 1);
+                    buf.fill(0);
+                    assert_eq!(file.read_into(&mut buf[..2]).await.unwrap(), 2);
+                    assert_eq!(&buf[..2], b"bc");
+                    assert_eq!(file.tell(), 3);
+                },
+            )
+            .await;
     }
 
     #[tokio::test]
     async fn short_stream_only_advances_by_bytes_returned() {
-        let mut file = reader(|offset, len| stream::iter([packet(offset, len.min(2))]).boxed());
-        assert!(
-            matches!(file.read_into(&mut [0; 4]).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
-        );
-        assert_eq!(file.tell(), 1);
-        assert_eq!(file.read_bytes(4).await.unwrap(), "bc");
-        assert_eq!(file.tell(), 3);
-        assert_eq!(file.read_bytes(4).await.unwrap(), "de");
-        assert_eq!(file.tell(), 5);
+        FILE_READER_FAULT_INJECTOR
+            .scope(|offset, len| stream::iter([packet(offset, len.min(2))]).boxed(), async {
+                let mut file = reader();
+                assert!(
+                    matches!(file.read_into(&mut [0; 4]).await, Err(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+                );
+                assert_eq!(file.tell(), 1);
+                assert_eq!(file.read_bytes(4).await.unwrap(), "bc");
+                assert_eq!(file.tell(), 3);
+                assert_eq!(file.read_bytes(4).await.unwrap(), "de");
+                assert_eq!(file.tell(), 5);
+            })
+            .await;
     }
 
     #[tokio::test]
     async fn resumed_read_keeps_the_remainder_when_buffer_shrinks() {
-        let mut file = reader(|offset, len| {
-            stream::once(async move {
-                tokio::task::yield_now().await;
-                packet(offset, len)
-            })
-            .boxed()
-        });
-        assert!(futures::poll!(Box::pin(file.read(&mut [0; 4]))).is_pending());
-        assert_eq!(file.tell(), 1);
-        let mut buf = [0; 3];
-        assert_eq!(file.read(&mut buf[..1]).await.unwrap(), 1);
-        assert_eq!(buf[0], b'b');
-        assert_eq!(file.tell(), 2);
-        assert_eq!(file.read(&mut buf).await.unwrap(), 3);
-        assert_eq!(&buf, b"cde");
-        assert_eq!(file.tell(), 5);
+        FILE_READER_FAULT_INJECTOR
+            .scope(
+                |offset, len| {
+                    stream::once(async move {
+                        tokio::task::yield_now().await;
+                        packet(offset, len)
+                    })
+                    .boxed()
+                },
+                async {
+                    let mut file = reader();
+                    assert!(futures::poll!(Box::pin(file.read(&mut [0; 4]))).is_pending());
+                    assert_eq!(file.tell(), 1);
+                    let mut buf = [0; 3];
+                    assert_eq!(file.read(&mut buf[..1]).await.unwrap(), 1);
+                    assert_eq!(buf[0], b'b');
+                    assert_eq!(file.tell(), 2);
+                    assert_eq!(file.read(&mut buf).await.unwrap(), 3);
+                    assert_eq!(&buf, b"cde");
+                    assert_eq!(file.tell(), 5);
+                },
+            )
+            .await;
     }
 
     #[tokio::test]
     async fn async_read_returns_progress_before_reporting_a_later_error() {
-        let mut file = reader(interrupted);
-        let mut buf = [0; 4];
-        assert_eq!(file.read(&mut buf).await.unwrap(), 2);
-        assert_eq!(&buf[..2], b"bc");
-        assert_eq!(file.tell(), 3);
-        let error = file.read(&mut buf).await.unwrap_err();
-        assert!(
-            matches!(error.get_ref().unwrap().downcast_ref::<HdfsError>(), Some(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
-        );
-        assert_eq!(file.tell(), 3);
-        assert_eq!(file.read(&mut buf).await.unwrap(), 2);
-        assert_eq!(&buf[..2], b"de");
+        FILE_READER_FAULT_INJECTOR
+            .scope(interrupted, async {
+                let mut file = reader();
+                let mut buf = [0; 4];
+                assert_eq!(file.read(&mut buf).await.unwrap(), 2);
+                assert_eq!(&buf[..2], b"bc");
+                assert_eq!(file.tell(), 3);
+                let error = file.read(&mut buf).await.unwrap_err();
+                assert!(
+                    matches!(error.get_ref().unwrap().downcast_ref::<HdfsError>(), Some(HdfsError::IOError(e)) if e.kind() == io::ErrorKind::ConnectionReset)
+                );
+                assert_eq!(file.tell(), 3);
+                assert_eq!(file.read(&mut buf).await.unwrap(), 2);
+                assert_eq!(&buf[..2], b"de");
+            })
+            .await;
     }
 }
