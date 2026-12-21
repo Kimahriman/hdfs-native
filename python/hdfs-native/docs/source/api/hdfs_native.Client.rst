@@ -11,10 +11,12 @@ Client
    .. autosummary::
 
       ~Client.append
+      ~Client.cancel_delegation_token
       ~Client.create
       ~Client.delete
       ~Client.get_acl_status
       ~Client.get_content_summary
+      ~Client.get_delegation_tokens
       ~Client.get_file_info
       ~Client.list_status
       ~Client.mkdirs
@@ -24,6 +26,7 @@ Client
       ~Client.remove_acl_entries
       ~Client.remove_default_acl
       ~Client.rename
+      ~Client.renew_delegation_token
       ~Client.set_acl
       ~Client.set_owner
       ~Client.set_permission
@@ -33,10 +36,12 @@ Client
    .. rubric:: Methods Documentation
 
    .. automethod:: append
+   .. automethod:: cancel_delegation_token
    .. automethod:: create
    .. automethod:: delete
    .. automethod:: get_acl_status
    .. automethod:: get_content_summary
+   .. automethod:: get_delegation_tokens
    .. automethod:: get_file_info
    .. automethod:: list_status
    .. automethod:: mkdirs
@@ -46,6 +51,7 @@ Client
    .. automethod:: remove_acl_entries
    .. automethod:: remove_default_acl
    .. automethod:: rename
+   .. automethod:: renew_delegation_token
    .. automethod:: set_acl
    .. automethod:: set_owner
    .. automethod:: set_permission

@@ -5,6 +5,14 @@ import pytest
 from hdfs_native import AclEntry, AsyncClient, Client, WriteOptions
 
 
+@pytest.mark.asyncio
+async def test_get_delegation_tokens_without_security(
+    client: Client, async_client: AsyncClient
+):
+    assert client.get_delegation_tokens("hdfs") == []
+    assert await async_client.get_delegation_tokens("hdfs") == []
+
+
 def test_sync(client: Client):
     client.create("/testfile").close()
     file_info = client.get_file_info("/testfile")

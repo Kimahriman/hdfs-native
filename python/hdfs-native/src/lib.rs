@@ -22,6 +22,7 @@ use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
 
 mod error;
+mod token;
 
 use crate::error::{
     BlocksNotFound, ChecksumError, DataTransferError, ErasureCodingError, FatalRPCError,
@@ -29,6 +30,7 @@ use crate::error::{
     NoSASLMechanism, OperationFailed, PythonHdfsError, RPCError, SASLError, TrashNotEnabled,
     UnsupportedErasureCodingPolicy, UrlParseError, XmlParseError,
 };
+use crate::token::PyToken;
 
 type PyHdfsResult<T> = Result<T, PythonHdfsError>;
 
@@ -629,6 +631,19 @@ impl RawClient {
         Ok(py.detach(|| self.inner.get_acl_status(path))?.into())
     }
 
+    pub fn get_delegation_tokens(&self, renewer: &str, py: Python) -> PyHdfsResult<Vec<PyToken>> {
+        let tokens = py.detach(|| self.inner.get_delegation_tokens(renewer))?;
+        Ok(tokens.into_iter().map(PyToken).collect())
+    }
+
+    pub fn renew_delegation_token(&self, token: &PyToken, py: Python) -> PyHdfsResult<u64> {
+        Ok(py.detach(|| self.inner.renew_delegation_token(&token.0))?)
+    }
+
+    pub fn cancel_delegation_token(&self, token: &PyToken, py: Python) -> PyHdfsResult<()> {
+        Ok(py.detach(|| self.inner.cancel_delegation_token(&token.0))?)
+    }
+
     pub fn check_access(&self, path: &str, mode: &str, py: Python) -> PyHdfsResult<()> {
         let mode = FsAction::from(mode);
         Ok(py.detach(|| self.inner.check_access(path, mode))?)
@@ -953,6 +968,19 @@ impl AsyncRawClient {
         Ok(self.inner.get_acl_status(&path).await?.into())
     }
 
+    pub async fn get_delegation_tokens(&self, renewer: String) -> PyHdfsResult<Vec<PyToken>> {
+        let tokens = self.inner.get_delegation_tokens(&renewer).await?;
+        Ok(tokens.into_iter().map(PyToken).collect())
+    }
+
+    pub async fn renew_delegation_token(&self, token: PyToken) -> PyHdfsResult<u64> {
+        Ok(self.inner.renew_delegation_token(&token.0).await?)
+    }
+
+    pub async fn cancel_delegation_token(&self, token: PyToken) -> PyHdfsResult<()> {
+        Ok(self.inner.cancel_delegation_token(&token.0).await?)
+    }
+
     pub async fn check_access(&self, path: String, mode: String) -> PyHdfsResult<()> {
         let mode = FsAction::from(mode);
         Ok(self.inner.check_access(&path, mode).await?)
@@ -968,6 +996,7 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWriteOptions>()?;
     m.add_class::<PyAclEntry>()?;
     m.add_class::<PyAclStatus>()?;
+    m.add_class::<PyToken>()?;
 
     m.add_class::<AsyncRawClient>()?;
 
