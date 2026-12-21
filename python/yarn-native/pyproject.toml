@@ -21,6 +21,9 @@ dev = ["maturin>=1.14", "pytest~=9.0"]
 [project.urls]
 repository = "https://github.com/Kimahriman/hdfs-native"
 
+[project.scripts]
+yarnn = "yarn_native.cli:main"
+
 [tool.maturin]
 module-name = "yarn_native._internal"
 
