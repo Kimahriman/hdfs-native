@@ -51,6 +51,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: maven
+          cache-dependency-path: rust/hdfs-native/minidfs/pom.xml
 
       - name: Download Hadoop
         run: |

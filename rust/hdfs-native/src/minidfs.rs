@@ -91,7 +91,7 @@ impl MiniDfs {
                 "--quiet",
                 "--errors",
                 "compile",
-                "exec:exec",
+                "org.codehaus.mojo:exec-maven-plugin:3.6.4:exec",
                 &format!(
                     "-Dexec.args=-cp %classpath main.Main {}",
                     feature_args.join(" ")
@@ -109,7 +109,7 @@ impl MiniDfs {
             command.env("HADOOP_KEYSTORE_PASSWORD", "kmspassword");
         }
 
-        // Maven's exec:exec goal starts the MiniDFS JVM as a child process.
+        // The Maven exec plugin starts the MiniDFS JVM as a child process.
         // Keep it in the same process group so Drop can terminate both.
         #[cfg(unix)]
         {

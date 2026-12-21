@@ -62,6 +62,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: maven
+          cache-dependency-path: rust/hdfs-native/minidfs/pom.xml
 
       - name: Install Kerberos
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev krb5-user
