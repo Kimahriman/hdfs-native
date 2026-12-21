@@ -24,7 +24,7 @@ def minidfs():
             "--quiet",
             "clean",
             "compile",
-            "exec:exec",
+            "org.codehaus.mojo:exec-maven-plugin:3.6.4:exec",
             "-Dexec.args=-cp %classpath main.Main trash",
         ],
         stdin=subprocess.DEVNULL,
