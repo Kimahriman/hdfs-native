@@ -50,6 +50,8 @@ public class Main {
 
         Configuration conf = new Configuration();
         conf.set("dfs.blocksize", "16777216"); // 16 MiB instead of 128 MiB
+        // Let tests exercise delegation tokens with simple authentication.
+        conf.setBoolean(DFSConfigKeys.DFS_NAMENODE_DELEGATION_TOKEN_ALWAYS_USE_KEY, true);
         if (flags.contains("trash")) {
             conf.set(FS_TRASH_INTERVAL_KEY, "60");
         }

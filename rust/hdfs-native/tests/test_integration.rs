@@ -26,13 +26,11 @@ mod test {
         let dfs = MiniDfs::default();
         let client = ClientBuilder::new().build().unwrap();
 
-        assert!(
-            client
-                .get_delegation_tokens("hdfs")
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let tokens = client.get_delegation_tokens("").await.unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind(), "HDFS_DELEGATION_TOKEN");
+        assert_eq!(tokens[0].service(), "127.0.0.1:9000");
+        client.cancel_delegation_token(&tokens[0]).await.unwrap();
         test_basic_hdfs_suite(&client).await.unwrap();
         assert_security_enabled_client_fallback().await;
         test_umask().await.unwrap();
