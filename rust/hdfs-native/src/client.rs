@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -108,19 +109,27 @@ struct MountLink {
 
 impl MountLink {
     fn new(viewfs_path: &str, hdfs_path: &str, protocol: Arc<NamenodeProtocol>) -> Self {
-        // We should never have an empty path, we always want things mounted at root ("/") by default.
         Self {
-            viewfs_path: viewfs_path.trim_end_matches("/").to_string(),
-            hdfs_path: hdfs_path.trim_end_matches("/").to_string(),
+            viewfs_path: viewfs_path.trim_end_matches('/').to_string(),
+            hdfs_path: hdfs_path.trim_end_matches('/').to_string(),
             protocol,
         }
     }
+
+    fn target_path(&self) -> &str {
+        if self.hdfs_path.is_empty() {
+            "/"
+        } else {
+            &self.hdfs_path
+        }
+    }
+
     /// Convert a viewfs path into a name service path if it matches this link
     fn resolve(&self, path: &str) -> Option<String> {
         // Make sure we don't partially match the last component. It either needs to be an exact
         // match to a viewfs path, or needs to match with a trailing slash
         if path == self.viewfs_path {
-            Some(self.hdfs_path.clone())
+            Some(self.target_path().to_owned())
         } else {
             path.strip_prefix(&format!("{}/", self.viewfs_path))
                 .map(|relative_path| format!("{}/{}", self.hdfs_path, relative_path))
@@ -136,19 +145,39 @@ struct MountTable {
 }
 
 impl MountTable {
-    fn resolve(&self, src: &str) -> (&MountLink, String) {
-        let path = if src.starts_with('/') {
-            src.to_string()
+    fn absolute_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        if path.starts_with('/') {
+            Cow::Borrowed(path)
         } else {
-            format!("{}/{}", self.home_dir, src)
-        };
+            Cow::Owned(format!("{}/{path}", self.home_dir))
+        }
+    }
 
+    fn resolve(&self, src: &str) -> (&MountLink, String) {
+        let path = self.absolute_path(src);
         for link in self.mounts.iter() {
             if let Some(resolved) = link.resolve(&path) {
                 return (link, resolved);
             }
         }
         (&self.fallback, self.fallback.resolve(&path).unwrap())
+    }
+
+    fn children_at(&self, absolute_path: &str) -> BTreeMap<String, Option<MountLink>> {
+        let prefix = format!("{}/", absolute_path.trim_end_matches('/'));
+        let mut children = BTreeMap::new();
+        for mount in &self.mounts {
+            let Some(relative_path) = mount.viewfs_path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some((name, _)) = relative_path.split_once('/') {
+                // A deeper mount implies a virtual directory unless a direct mount already exists.
+                children.entry(name.to_owned()).or_insert(None);
+            } else {
+                children.insert(relative_path.to_owned(), Some(mount.clone()));
+            }
+        }
+        children
     }
 }
 
@@ -765,8 +794,8 @@ impl Client {
         }
     }
 
-    /// Retrives a list of all files in directories located at `path`. Wrapper around `list_status_iter` that
-    /// returns Err if any part of the stream fails, or Ok if all file statuses were found successfully.
+    /// Lists entries at `path`, including ViewFS mounts and their virtual parent directories.
+    /// Returns an error if any result from `list_status_iter` fails.
     pub async fn list_status(&self, path: &str, recursive: bool) -> Result<Vec<FileStatus>> {
         let iter = self.list_status_iter(path, recursive);
         let statuses = iter
@@ -782,7 +811,8 @@ impl Client {
         Ok(resolved_statues)
     }
 
-    /// Retrives an iterator of all files in directories located at `path`.
+    /// Iterates over entries at `path`. If `recursive` is true, descends into directories,
+    /// including directories reached through ViewFS mounts.
     pub fn list_status_iter(&self, path: &str, recursive: bool) -> ListStatusIterator {
         ListStatusIterator::new(path.to_string(), Arc::clone(&self.mount_table), recursive)
     }
@@ -1513,71 +1543,151 @@ impl Default for Client {
     }
 }
 
-pub(crate) struct DirListingIterator {
+struct DirListingIterator {
     path: String,
     resolved_path: String,
     link: MountLink,
-    files_only: bool,
-    partial_listing: VecDeque<HdfsFileStatusProto>,
-    remaining: u32,
-    last_seen: Vec<u8>,
+    // A child with no direct mount is a virtual directory containing deeper mounts.
+    mount_children: BTreeMap<String, Option<MountLink>>,
+    backing_entries: VecDeque<HdfsFileStatusProto>,
+    backing_has_more: bool,
+    start_after: Vec<u8>,
 }
 
 impl DirListingIterator {
-    fn new(path: String, mount_table: &Arc<MountTable>, files_only: bool) -> Self {
+    fn new(path: String, mount_table: &MountTable) -> Self {
         let (link, resolved_path) = mount_table.resolve(&path);
+        let absolute_path = mount_table.absolute_path(&path);
+        let mount_children = mount_table.children_at(&absolute_path);
+        // An empty path means the home directory. Use its absolute path for mount children
+        // so recursive listing resolves them under the home directory.
+        let path = if path.is_empty() && !mount_children.is_empty() {
+            absolute_path.trim_end_matches('/').to_owned()
+        } else {
+            path
+        };
 
         DirListingIterator {
             path,
             resolved_path,
             link: link.clone(),
-            files_only,
-            partial_listing: VecDeque::new(),
-            remaining: 1,
-            last_seen: Vec::new(),
+            mount_children,
+            backing_entries: VecDeque::new(),
+            backing_has_more: true,
+            start_after: Vec::new(),
         }
     }
 
-    async fn get_next_batch(&mut self) -> Result<bool> {
-        let listing = self
+    async fn fetch_backing_batch(&mut self) -> Result<()> {
+        let batch = match self
             .link
             .protocol
-            .get_listing(&self.resolved_path, self.last_seen.clone(), false)
-            .await?;
+            .get_listing(&self.resolved_path, self.start_after.clone(), false)
+            .await
+        {
+            Ok(listing) => listing.dir_list,
+            // HDFS also reports file ancestors as access-control errors. Skip the backing
+            // listing only after confirming that a file blocks this virtual directory.
+            Err(HdfsError::PermissionDenied(_))
+                if !self.mount_children.is_empty() && self.has_backing_file_ancestor().await =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(batch) = batch else {
+            // A directory with mount-table children can exist entirely in ViewFS.
+            self.backing_has_more = false;
+            return if self.mount_children.is_empty() {
+                Err(HdfsError::FileNotFound(self.path.clone()))
+            } else {
+                Ok(())
+            };
+        };
 
-        if let Some(dir_list) = listing.dir_list {
-            self.last_seen = dir_list
-                .partial_listing
-                .last()
-                .map(|p| p.path.clone())
-                .unwrap_or(Vec::new());
+        let mut entries = batch.partial_listing;
+        self.backing_has_more = batch.remaining_entries > 0;
+        // Advance past the last entry the NameNode sent, even if ViewFS hides it.
+        self.start_after = entries
+            .last()
+            .map(|status| status.path.clone())
+            .unwrap_or_default();
 
-            self.remaining = dir_list.remaining_entries;
-
-            self.partial_listing = dir_list
-                .partial_listing
-                .into_iter()
-                .filter(|s| !self.files_only || s.file_type() != FileType::IsDir)
-                .collect();
-            Ok(!self.partial_listing.is_empty())
-        } else {
-            Err(HdfsError::FileNotFound(self.path.clone()))
+        if !self.mount_children.is_empty() {
+            entries.retain(|status| {
+                let name = std::str::from_utf8(&status.path).unwrap();
+                // An empty name is the backing file itself. ViewFS makes this path a directory.
+                !name.is_empty() && !self.mount_children.contains_key(name)
+            });
         }
+        self.backing_entries = entries.into();
+        Ok(())
     }
 
-    pub async fn next(&mut self) -> Option<Result<FileStatus>> {
-        if self.partial_listing.is_empty()
-            && self.remaining > 0
-            && let Err(error) = self.get_next_batch().await
-        {
-            self.remaining = 0;
-            return Some(Err(error));
+    async fn has_backing_file_ancestor(&self) -> bool {
+        let mut path = self.resolved_path.trim_end_matches('/');
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            match self.link.protocol.get_file_info(parent).await {
+                Ok(response) => {
+                    return response
+                        .fs
+                        .is_some_and(|status| status.file_type() == FileType::IsFile);
+                }
+                // This lookup may have hit the same file farther up the path.
+                Err(HdfsError::PermissionDenied(_)) => path = parent,
+                Err(_) => break,
+            }
         }
-        if let Some(next) = self.partial_listing.pop_front() {
-            Some(Ok(FileStatus::from(next, &self.path)))
+        false
+    }
+
+    async fn next(&mut self) -> Option<Result<FileStatus>> {
+        // Keep the mount names available for filtering until all backing batches are read.
+        while self.backing_entries.is_empty() && self.backing_has_more {
+            if let Err(error) = self.fetch_backing_batch().await {
+                self.backing_has_more = false;
+                self.mount_children.clear();
+                return Some(Err(error));
+            }
+        }
+        if let Some(status) = self.backing_entries.pop_front() {
+            return Some(Ok(FileStatus::from(status, &self.path)));
+        }
+        self.next_mount_child().await
+    }
+
+    async fn next_mount_child(&mut self) -> Option<Result<FileStatus>> {
+        let (name, mount) = self.mount_children.first_key_value()?;
+        let path = Client::join_paths(&self.path, name);
+        let target = if let Some(mount) = mount {
+            mount
+                .protocol
+                .get_file_info(mount.target_path())
+                .await
+                .map(|response| response.fs)
         } else {
-            None
-        }
+            Ok(None)
+        };
+        // Leave the entry queued if the caller cancels while the metadata request is in flight.
+        self.mount_children.pop_first();
+        Some(target.map(|status| match status {
+            Some(status) => FileStatus::from(status, &path),
+            None => FileStatus {
+                path,
+                length: 0,
+                isdir: true,
+                permission: 0o555,
+                owner: String::new(),
+                group: String::new(),
+                modification_time: 0,
+                access_time: 0,
+                replication: None,
+                blocksize: None,
+            },
+        }))
     }
 }
 
@@ -1589,7 +1699,7 @@ pub struct ListStatusIterator {
 
 impl ListStatusIterator {
     fn new(path: String, mount_table: Arc<MountTable>, recursive: bool) -> Self {
-        let initial = DirListingIterator::new(path.clone(), &mount_table, false);
+        let initial = DirListingIterator::new(path, &mount_table);
 
         ListStatusIterator {
             mount_table,
@@ -1611,7 +1721,6 @@ impl ListStatusIterator {
                             iters.push(DirListingIterator::new(
                                 file.path.clone(),
                                 &self.mount_table,
-                                false,
                             ))
                         }
                         next_file = Some(Ok(file));
