@@ -7,12 +7,13 @@ import stat
 import time
 from collections.abc import Callable, Iterator
 from datetime import datetime
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, overload
 
 import pytest
 
-from hdfs_native import AclEntry, Client
+from hdfs_native import AclEntry, Client, Token
 from hdfs_native.cli import main as cli_main
 from hdfs_native.error import RPCError
 
@@ -797,3 +798,40 @@ def test_touch(client: Client):
     status = client.get_file_info("/testfile")
     assert status.modification_time == timestamp
     assert status.access_time == timestamp
+
+
+def test_fetchdt(minidfs: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    client = Client(minidfs)
+    renewer = os.environ.get("HADOOP_USER_NAME") or client.get_file_info("/").owner
+    path = tmp_path / "tokens"
+
+    cli_main(["fetchdt", "--renewer", renewer, str(path)])
+
+    original = path.read_bytes()
+    assert original.startswith(b"HDTS\x00")
+    (token,) = Token.read_token_file(path)
+    service = minidfs.removeprefix("hdfs://")
+    assert token.kind == "HDFS_DELEGATION_TOKEN"
+    assert token.service == token.alias == service
+
+    cli_main(["fetchdt", "--print", str(path)])
+    assert capsys.readouterr().out == (
+        f"Token ('HDFS_DELEGATION_TOKEN') for {service!r} (alias {service!r})\n"
+    )
+
+    cli_main(["fetchdt", "--renew", str(path)])
+    cli_main(["fetchdt", "--fs", minidfs, "--cancel", str(path)])
+    assert path.read_bytes() == original
+
+    with pytest.raises(RPCError, match="InvalidToken"):
+        cli_main(["fetchdt", "--renew", str(path)])
+
+
+@pytest.mark.parametrize(
+    "options", [["--renew", "--cancel"], ["--print", "--renewer", "alice"]]
+)
+def test_fetchdt_conflicting_options(options: list[str]):
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["fetchdt", *options, "tokens"])
+
+    assert exc.value.code == 2

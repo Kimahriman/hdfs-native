@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from argcomplete import autocomplete
 
-from hdfs_native import AclEntry, AclStatus, Client
+from hdfs_native import AclEntry, AclStatus, Client, Token
 from hdfs_native._internal import FileStatus, WriteOptions
 from hdfs_native.error import TrashNotEnabled
 
@@ -23,7 +23,7 @@ __all__ = ["main"]
 
 
 @functools.cache
-def _get_client(connection_url: str | None = None):
+def _get_client(connection_url: str | None = None) -> Client:
     return Client(connection_url)
 
 
@@ -924,6 +924,30 @@ def touch(args: Namespace):
                 client.set_times(path, modification_time, access_time)
 
 
+def fetchdt(args: Namespace):
+    if args.print_tokens or args.renew or args.cancel:
+        for token in Token.read_token_file(args.token_file):
+            if args.print_tokens:
+                print(
+                    f"Token ({token.kind!r}) for {token.service!r} (alias {token.alias!r})"
+                )
+            elif token.kind == "HDFS_DELEGATION_TOKEN":
+                # HA tokens use a logical nameservice instead of a host and port.
+                service = token.service.removeprefix("ha-hdfs:")
+                client = _get_client(args.fs or f"hdfs://{service}")
+                if args.renew:
+                    client.renew_delegation_token(token)
+                else:
+                    client.cancel_delegation_token(token)
+        return
+
+    client = _get_client(args.fs)
+    tokens = client.get_delegation_tokens(args.renewer or "")
+    if not tokens:
+        raise SystemExit("fetchdt: the filesystem did not issue any delegation tokens")
+    Token.write_token_file(args.token_file, tokens)
+
+
 def main(in_args: Sequence[str] | None = None):
     """Run the HDFS command-line interface.
 
@@ -1038,6 +1062,33 @@ def main(in_args: Sequence[str] | None = None):
         nargs="+",
     ).completer = _client_completer  # type: ignore
     du_parser.set_defaults(func=du)
+
+    fetchdt_parser = subparsers.add_parser(
+        "fetchdt",
+        help="Fetch or manage HDFS delegation tokens",
+        description="Fetch HDFS delegation tokens into a local Hadoop credentials file",
+    )
+    fetchdt_parser.add_argument(
+        "--fs",
+        metavar="URL",
+        help="HDFS or ViewFS URL (fetch defaults to fs.defaultFS, renew and cancel use token services)",
+    )
+    fetchdt_mode = fetchdt_parser.add_mutually_exclusive_group()
+    fetchdt_mode.add_argument("--renewer", help="User allowed to renew fetched tokens")
+    fetchdt_mode.add_argument(
+        "--print",
+        dest="print_tokens",
+        action="store_true",
+        help="Display token metadata from the file",
+    )
+    fetchdt_mode.add_argument(
+        "--renew", action="store_true", help="Renew HDFS tokens in the file"
+    )
+    fetchdt_mode.add_argument(
+        "--cancel", action="store_true", help="Cancel HDFS tokens in the file"
+    )
+    fetchdt_parser.add_argument("token_file", help="Local Hadoop credentials file")
+    fetchdt_parser.set_defaults(func=fetchdt)
 
     get_parser = subparsers.add_parser(
         "get",

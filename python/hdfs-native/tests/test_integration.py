@@ -6,11 +6,15 @@ from hdfs_native import AclEntry, AsyncClient, Client, WriteOptions
 
 
 @pytest.mark.asyncio
-async def test_get_delegation_tokens_without_security(
+async def test_get_delegation_tokens_with_simple_auth(
     client: Client, async_client: AsyncClient
 ):
-    assert client.get_delegation_tokens("hdfs") == []
-    assert await async_client.get_delegation_tokens("hdfs") == []
+    (sync_token,) = client.get_delegation_tokens("")
+    (async_token,) = await async_client.get_delegation_tokens("")
+    assert sync_token.kind == async_token.kind == "HDFS_DELEGATION_TOKEN"
+    assert sync_token.service == async_token.service == "127.0.0.1:9000"
+    client.cancel_delegation_token(sync_token)
+    await async_client.cancel_delegation_token(async_token)
 
 
 def test_sync(client: Client):
