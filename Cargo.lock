@@ -941,7 +941,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hdfs-native"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "hdfs-native-python"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "bytes",
  "env_logger",
@@ -3149,7 +3149,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yarn-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hadoop-native",
@@ -3168,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "yarn-native-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "env_logger",
  "pyo3",
