@@ -182,6 +182,7 @@ class BaseFileSystem(AbstractFileSystem):
             if maxdepth is not None:
                 raise NotImplementedError("maxdepth is not supported with total")
 
+            path = self._strip_protocol(path)
             content_summary = self.client.get_content_summary(path)
             return content_summary.length
         else:

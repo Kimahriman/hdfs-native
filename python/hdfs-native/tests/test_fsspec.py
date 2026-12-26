@@ -156,10 +156,12 @@ class TestFsspecBase(ABC):
             file.write(b"hello again")
 
         assert fs.du("/test") == 11
+        assert fs.du(fs.unstrip_protocol("/test")) == 11
         assert fs.du("/test2") == 11
-        assert fs.du("/") == 22
 
-        assert fs.du("/", total=False) == {"/test": 11, "/test2": 11}
+        for root in ("/", fs.unstrip_protocol("/")):
+            assert fs.du(root) == 22
+            assert fs.du(root, total=False) == {"/test": 11, "/test2": 11}
 
 
 class TestBaseFileSystem(TestFsspecBase):
