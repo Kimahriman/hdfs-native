@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use url::Url;
 
 use crate::acl::{AclEntry, AclStatus, FsAction};
@@ -337,8 +337,12 @@ impl ClientBuilder {
         self
     }
 
-    /// Use a dedicated tokio runtime for spawned tasks and IO operations. Can either take ownership of a whole [Runtime]
-    /// or take a [Handle] to an externally owned runtime. The runtime needs the IO and time drivers enabled.
+    /// Use a dedicated Tokio runtime for spawned tasks and I/O. Enable its I/O and time drivers.
+    ///
+    /// Pass an owned multi-thread [Runtime] or a [Handle] to a runtime you own. The builder
+    /// rejects owned current-thread runtimes. For a current-thread handle, keep driving its
+    /// runtime with [`Runtime::block_on`] while an RPC is pending, even if you await the RPC
+    /// on another runtime.
     pub fn with_io_runtime(mut self, runtime: impl Into<IORuntime>) -> Self {
         self.runtime = Some(runtime.into());
         self
@@ -372,9 +376,10 @@ impl ClientBuilder {
     ///
     /// Use [`Self::build_async`] from async code when Hadoop XML config files may be loaded from
     /// disk.
-    pub fn build(mut self) -> Result<Client> {
-        let config = Configuration::new(self.config_dir.take(), self.config.take())?;
-        self.build_with_config(config)
+    pub fn build(self) -> Result<Client> {
+        let mut builder = self.validate_io_runtime()?;
+        let config = Configuration::new(builder.config_dir.take(), builder.config.take())?;
+        builder.build_with_config(config)
     }
 
     /// Asynchronously create a [Client] instance, loading XML config files without blocking a
@@ -382,9 +387,28 @@ impl ClientBuilder {
     ///
     /// Use this method when building from async code and Hadoop XML configs may be loaded from
     /// disk.
-    pub async fn build_async(mut self) -> Result<Client> {
-        let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
-        self.build_with_config(config)
+    pub async fn build_async(self) -> Result<Client> {
+        let mut builder = self.validate_io_runtime()?;
+        let config =
+            Configuration::new_async(builder.config_dir.take(), builder.config.take()).await?;
+        builder.build_with_config(config)
+    }
+
+    fn validate_io_runtime(self) -> Result<Self> {
+        match self.runtime {
+            Some(IORuntime::Runtime(rt))
+                if rt.handle().runtime_flavor() == RuntimeFlavor::CurrentThread =>
+            {
+                // Dropping a runtime can block or panic inside another runtime.
+                rt.shutdown_background();
+                Err(HdfsError::InvalidArgument(
+                    "Cannot drive an owned current-thread Tokio runtime. \
+                     Pass a Handle or a multi-thread runtime instead."
+                        .to_string(),
+                ))
+            }
+            _ => Ok(self),
+        }
     }
 
     fn build_with_config(self, config: Configuration) -> Result<Client> {
@@ -2034,6 +2058,53 @@ mod test {
                 .build()
                 .is_ok()
         );
+    }
+
+    fn current_thread_runtime() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_reject_owned_current_thread_runtime() {
+        let error = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(current_thread_runtime())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            super::HdfsError::InvalidArgument(message) if message.contains("current-thread")
+        ));
+    }
+
+    #[test]
+    fn test_reject_owned_current_thread_runtime_async() {
+        let runtime = current_thread_runtime();
+        let task = runtime.spawn(std::future::pending::<()>());
+        let builder = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(runtime);
+        let error = RT.block_on(builder.build_async()).unwrap_err();
+        assert!(matches!(
+            error,
+            super::HdfsError::InvalidArgument(message) if message.contains("current-thread")
+        ));
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn test_borrowed_current_thread_runtime() {
+        let runtime = current_thread_runtime();
+        let builder = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(runtime.handle().clone());
+        let client = RT.block_on(builder.build_async()).unwrap();
+        assert_eq!(client.rt_holder.get_handle().id(), runtime.handle().id());
+        drop(client);
+        assert_eq!(runtime.block_on(runtime.spawn(async { 42 })).unwrap(), 42);
     }
 
     #[test]
