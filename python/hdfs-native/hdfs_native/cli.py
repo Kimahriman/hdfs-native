@@ -64,6 +64,10 @@ def _verify_nameservices_match(*urls: str) -> None:
             raise ValueError(
                 f"Protocol and host must match: {first.scheme}://{first.hostname} != {parsed.scheme}://{parsed.hostname}"
             )
+        if first.port != parsed.port:
+            raise ValueError(
+                "Specify the same port for all paths or omit it for all paths"
+            )
 
 
 def _path_for_url(url: str) -> str:

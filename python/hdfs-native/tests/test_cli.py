@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, overload
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -497,6 +498,35 @@ def test_mv(client: Client):
 
     client.get_file_info("/testdir/testfile1")
     client.get_file_info("/testdir/testfile2")
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ["hdfs://nn:8020/in/a", "hdfs://nn:9000/out/a"],
+        ["hdfs://nn:9000/in/b", "hdfs://nn:8020/in/a", "hdfs://nn:9000/out"],
+        ["hdfs://nn/in/a", "hdfs://nn:8020/out/a"],
+        ["hdfs://nn:8020/in/a", "hdfs://nn/out/a"],
+    ],
+)
+def test_mv_rejects_mismatched_ports_before_client_lookup(paths: list[str]):
+    with patch("hdfs_native.cli._get_client") as get_client:
+        with pytest.raises(ValueError, match="port"):
+            cli_main(["mv", *paths])
+        get_client.assert_not_called()
+
+
+@pytest.mark.parametrize("prefix", ["hdfs://nn:8020", "hdfs://nn", ""])
+def test_mv_matching_nameservices(prefix: str):
+    with patch("hdfs_native.cli._get_client") as get_client:
+        client = get_client.return_value
+        client.get_file_info.side_effect = FileNotFoundError
+        client.glob_status.return_value = [Mock(path="/in/a")]
+
+        cli_main(["mv", f"{prefix}/in/a", f"{prefix}/out/a"])
+
+        client.glob_status.assert_called_once_with("/in/a")
+        client.rename.assert_called_once_with("/in/a", "/out/a")
 
 
 def test_put(client: Client):
