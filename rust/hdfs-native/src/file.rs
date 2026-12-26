@@ -21,8 +21,10 @@ use crate::namenode::protocol::{LeaseTracker, NamenodeProtocol};
 use crate::proto::hdfs;
 use crate::{HdfsError, Result};
 
-const COMPLETE_RETRY_DELAY_MS: u64 = 500;
-const COMPLETE_RETRIES: u32 = 5;
+// The last block usually reaches the NameNode a few milliseconds after the first try. The delay
+// doubles for each retry, 16 seconds in total.
+const COMPLETE_RETRY_DELAY_MS: u64 = 4;
+const COMPLETE_RETRIES: u32 = 12;
 
 fn io_error(error: HdfsError) -> io::Error {
     io::Error::other(error)
