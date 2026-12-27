@@ -71,6 +71,7 @@
 use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
+    str::FromStr,
 };
 
 use base64::{Engine as _, engine::general_purpose};
@@ -106,10 +107,10 @@ enum Qop {
     AuthConf = 2,
 }
 
-impl TryFrom<&str> for Qop {
-    type Error = HdfsError;
+impl FromStr for Qop {
+    type Err = HdfsError;
 
-    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "auth" => Ok(Self::Auth),
             "auth-int" => Ok(Self::AuthInt),
@@ -273,7 +274,7 @@ impl TryFrom<Vec<u8>> for Challenge {
                 "No qop supplied in DIGEST challenge".to_string(),
             ))?
             .split(',')
-            .map(|s| s.try_into())
+            .map(str::parse)
             .collect::<Result<Vec<Qop>>>()?;
         let maxbuf: u32 = options
             .get("maxbuf")
