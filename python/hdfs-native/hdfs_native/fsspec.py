@@ -54,7 +54,9 @@ class BaseFileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path: str) -> str:
-        url = urllib.parse.urlparse(path)
+        # Parse bare paths like qualified ones so ";" stays part of the filename.
+        scheme = cls.protocol if isinstance(cls.protocol, str) else ""
+        url = urllib.parse.urlparse(path, scheme=scheme)
         return url.path or cls.root_marker
 
     def unstrip_protocol(self, name: str) -> str:

@@ -2,12 +2,40 @@ import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import cast
+from unittest.mock import Mock, patch
 
 import fsspec
 import pytest
 
 from hdfs_native.error import RPCError
-from hdfs_native.fsspec import BaseFileSystem
+from hdfs_native.fsspec import BaseFileSystem, HdfsFileSystem, ViewfsFileSystem
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+@pytest.mark.parametrize("suffix", [";v=2", ";", ";;"])
+def test_listed_semicolon_path(fs_class, suffix):
+    path = f"/data/part{suffix}"
+    prefix = Mock(path="/data/part", isdir=False, length=3, modification_time=3000)
+    target = Mock(path=path, isdir=False, length=17, modification_time=17000)
+    entries = {prefix.path: prefix, path: target}
+
+    with patch("hdfs_native.fsspec.Client") as client:
+        fs = fs_class(host="ns", port=8020, skip_instance_cache=True)
+        client.return_value.list_status.return_value = list(entries.values())
+        client.return_value.get_file_info.side_effect = entries.__getitem__
+
+        entry = fs.ls("/data")[1]
+        name = entry["name"]
+        uri = f"{fs.protocol}://ns:8020{path}"
+        assert fs.info(name) == entry == fs.info(uri)
+        assert fs.modified(name) == datetime.fromtimestamp(17)
+        assert fs.unstrip_protocol(name) == uri
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+def test_strip_protocol_parameters(fs_class):
+    assert fs_class._strip_protocol("/part;v=2?x=1#frag") == "/part;v=2"
+    assert fs_class._strip_protocol("https://ns/part;v=2?x=1#frag") == "/part"
 
 
 def test_config(minidfs: str):
