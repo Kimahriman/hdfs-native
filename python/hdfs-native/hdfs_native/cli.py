@@ -11,12 +11,12 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
-from urllib.parse import urlparse
 
 from argcomplete import autocomplete
 
 from hdfs_native import AclEntry, AclStatus, Client, Token
 from hdfs_native._internal import FileStatus, WriteOptions
+from hdfs_native._paths import Endpoint, split_path
 from hdfs_native.error import TrashNotEnabled
 
 __all__ = ["main"]
@@ -27,63 +27,24 @@ def _get_client(connection_url: str | None = None) -> Client:
     return Client(connection_url)
 
 
-def _prefix_for_url(url: str) -> str:
-    parsed = urlparse(url)
-
-    if parsed.scheme:
-        prefix = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            prefix += f":{parsed.port}"
-        return prefix
-
-    return ""
+def _split_cli_path(value: str) -> tuple[Endpoint | None, str]:
+    endpoint, path = split_path(value)
+    if endpoint is None and path.startswith("//") and path[2:3] not in ("", "/"):
+        raise ValueError("A filesystem authority must include a scheme")
+    return endpoint, path
 
 
-def _client_for_url(url: str) -> Client:
-    parsed = urlparse(url)
-
-    if parsed.scheme:
-        connection_url = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            connection_url += f":{parsed.port}"
-        return _get_client(connection_url)
-    elif parsed.hostname or parsed.port:
-        raise ValueError(
-            f"Cannot provide host or port without scheme: {parsed.hostname}"
-        )
-    else:
-        return _get_client()
-
-
-def _verify_nameservices_match(*urls: str) -> None:
-    first = urlparse(urls[0])
-
-    for url in urls[1:]:
-        parsed = urlparse(url)
-        if first.scheme != parsed.scheme or first.hostname != parsed.hostname:
-            raise ValueError(
-                f"Protocol and host must match: {first.scheme}://{first.hostname} != {parsed.scheme}://{parsed.hostname}"
-            )
-
-
-def _path_for_url(url: str) -> str:
-    return urlparse(url).path
+def _client_for_path(value: str) -> tuple[Client, str, str]:
+    endpoint, path = _split_cli_path(value)
+    prefix = endpoint.prefix if endpoint is not None else ""
+    return _get_client(prefix or None), path, prefix
 
 
 def _glob_path(client: Client, glob: str) -> list[str]:
     statuses = client.glob_status(glob)
-    if len(statuses) == 0:
+    if not statuses:
         raise FileNotFoundError(glob)
-
     return [status.path for status in statuses]
-
-
-def _glob_status(client: Client, glob: str) -> list[FileStatus]:
-    statuses = client.glob_status(glob)
-    if len(statuses) == 0:
-        raise FileNotFoundError(glob)
-
-    return statuses
 
 
 def _glob_local_path(glob_pattern: str) -> list[str]:
@@ -181,10 +142,8 @@ def _human_size(num: int):
 
 
 def _client_completer(prefix: str, **kwargs) -> Iterator[str]:
-    client = _client_for_url(prefix)
-    path_prefix = _prefix_for_url(prefix)
-
-    glob_results = client.glob_status(f"{_path_for_url(prefix)}*")
+    client, path, path_prefix = _client_for_path(prefix)
+    glob_results = client.glob_status(f"{path}*")
     for status in glob_results:
         if status.isdir:
             yield f"{path_prefix}{status.path}/"
@@ -194,8 +153,8 @@ def _client_completer(prefix: str, **kwargs) -> Iterator[str]:
 
 def cat(args: Namespace):
     for src in args.src:
-        client = _client_for_url(src)
-        for path in _glob_path(client, _path_for_url(src)):
+        client, pattern, _ = _client_for_path(src)
+        for path in _glob_path(client, pattern):
             with client.read(path) as file:
                 for chunk in file.read_range_stream(0, len(file)):
                     sys.stdout.buffer.write(chunk)
@@ -210,8 +169,8 @@ def chmod(args: Namespace):
     permission = int(args.octalmode, base=8)
 
     for url in args.path:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        client, pattern, _ = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             if args.recursive:
                 for status in client.list_status(path, True):
                     client.set_permission(status.path, permission)
@@ -232,8 +191,8 @@ def chown(args: Namespace):
         group = split[1]
 
     for url in args.path:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        client, pattern, _ = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             if args.recursive:
                 for status in client.list_status(path, True):
                     client.set_owner(status.path, owner, group)
@@ -257,10 +216,8 @@ def du(args: Namespace):
         parsed.append(header)
 
     for url in args.path:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
-            prefix = _prefix_for_url(url)
-
+        client, pattern, prefix = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             if args.summary:
                 summaries = [(prefix + path, client.get_content_summary(path))]
             else:
@@ -331,8 +288,8 @@ def get(args: Namespace):
         dst = os.getcwd()
 
     for url in srcs:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        client, pattern, _ = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             paths.append((client, path))
 
     dst_is_dir = os.path.isdir(dst)
@@ -473,12 +430,10 @@ def _print_acl_status(acl_status: AclStatus, full_path: str) -> None:
 
 def getfacl(args: Namespace):
     for url in args.path:
-        client = _client_for_url(url)
+        client, pattern, prefix = _client_for_path(url)
 
         # Glob expand the path
-        for path in _glob_path(client, _path_for_url(url)):
-            prefix = _prefix_for_url(url)
-
+        for path in _glob_path(client, pattern):
             if args.recursive:
                 # For recursive, list all files under this path and get their ACLs
                 for status in client.list_status(path, recursive=True):
@@ -597,12 +552,9 @@ def ls(args: Namespace):
                 print(" ".join(formatted_fields))
 
     for url in args.path:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        client, pattern, prefix = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             status = client.get_file_info(path)
-
-            prefix = _prefix_for_url(url)
-
             if status.isdir:
                 parsed = [
                     parse_status(status, prefix)
@@ -622,15 +574,19 @@ def mkdir(args: Namespace):
     create_parent = args.parent
 
     for url in args.path:
-        client = _client_for_url(url)
-        client.mkdirs(_path_for_url(url), create_parent=create_parent)
+        client, path, _ = _client_for_path(url)
+        client.mkdirs(path, create_parent=create_parent)
 
 
 def mv(args: Namespace):
-    _verify_nameservices_match(args.dst, *args.src)
+    destination, dst_path = _split_cli_path(args.dst)
+    sources = [_split_cli_path(pattern) for pattern in args.src]
+    if any(endpoint != destination for endpoint, _ in sources):
+        raise ValueError(
+            "Source and destination protocols, hosts, and ports must match"
+        )
 
-    client = _client_for_url(args.dst)
-    dst_path = _path_for_url(args.dst)
+    client = _get_client(destination.prefix if destination is not None else None)
 
     dst_isdir = False
     try:
@@ -639,9 +595,7 @@ def mv(args: Namespace):
         pass
 
     resolved_src = [
-        path
-        for pattern in args.src
-        for path in _glob_path(client, _path_for_url(pattern))
+        path for _, pattern in sources for path in _glob_path(client, pattern)
     ]
 
     if len(resolved_src) > 1 and not dst_isdir:
@@ -649,8 +603,7 @@ def mv(args: Namespace):
             "destination must be a directory if multiple sources are provided"
         )
 
-    for src in resolved_src:
-        src_path = _path_for_url(src)
+    for src_path in resolved_src:
         if dst_isdir:
             target_path = os.path.join(dst_path, os.path.basename(src_path))
         else:
@@ -668,8 +621,7 @@ def put(args: Namespace):
     if len(paths) == 0:
         raise FileNotFoundError("No files matched patterns")
 
-    client = _client_for_url(args.dst)
-    dst_path = _path_for_url(args.dst)
+    client, dst_path, _ = _client_for_path(args.dst)
 
     dst_is_dir = False
     try:
@@ -713,9 +665,9 @@ def put(args: Namespace):
 
 def rm(args: Namespace):
     for url in args.src:
-        client = _client_for_url(url)
+        client, pattern, _ = _client_for_path(url)
         try:
-            for path in _glob_path(client, _path_for_url(url)):
+            for path in _glob_path(client, pattern):
                 if args.skip_trash:
                     if not client.delete(path, args.recursive) and not args.force:
                         raise FileNotFoundError(f"Failed to delete {path}")
@@ -744,8 +696,8 @@ def rm(args: Namespace):
 
 def rmdir(args: Namespace):
     for url in args.dir:
-        client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        client, pattern, _ = _client_for_path(url)
+        for path in _glob_path(client, pattern):
             status = client.get_file_info(path)
             if not status.isdir:
                 raise ValueError(f"{path} is not a directory")
@@ -862,10 +814,10 @@ def setfacl(args: Namespace):
     # Process each path
     for path_spec in paths:
         # Parse URL
-        client = _client_for_url(path_spec)
+        client, pattern, _ = _client_for_path(path_spec)
 
         # Glob expand the path
-        for path in _glob_path(client, _path_for_url(path_spec)):
+        for path in _glob_path(client, pattern):
             if args.recursive:
                 # For recursive, apply to all files under this path
                 for status in client.list_status(path, recursive=True):
@@ -891,37 +843,23 @@ def touch(args: Namespace):
         timestamp = datetime.strptime(args.timestamp, r"%Y%m%d:%H%M%S")
 
     for url in args.path:
-        client = _client_for_url(url)
-        path = _path_for_url(url)
-        now = datetime.now(UTC)
-
-        try:
-            for status in _glob_status(client, _path_for_url(url)):
-                new_timestamp = now if timestamp is None else timestamp
-                access_time = int(new_timestamp.timestamp() * 1000)
-                modification_time = int(new_timestamp.timestamp() * 1000)
-                if args.access_time:
-                    modification_time = status.modification_time
-                if args.modification_time:
-                    access_time = status.access_time
-
-                client.set_times(path, modification_time, access_time)
-        except FileNotFoundError:
+        client, path, _ = _client_for_path(url)
+        new_time = int((timestamp or datetime.now(UTC)).timestamp() * 1000)
+        statuses = client.glob_status(path)
+        if not statuses:
             if args.only_change:
-                return
-
+                continue
             client.create(path).close()
+            if timestamp is None:
+                continue
+            statuses = [client.get_file_info(path)]
 
-            if timestamp:
-                status = client.get_file_info(path)
-                access_time = int(timestamp.timestamp() * 1000)
-                modification_time = int(timestamp.timestamp() * 1000)
-                if args.access_time:
-                    modification_time = status.modification_time
-                if args.modification_time:
-                    access_time = status.access_time
-
-                client.set_times(path, modification_time, access_time)
+        for status in statuses:
+            modification_time = (
+                status.modification_time if args.access_time else new_time
+            )
+            access_time = status.access_time if args.modification_time else new_time
+            client.set_times(status.path, modification_time, access_time)
 
 
 def fetchdt(args: Namespace):
