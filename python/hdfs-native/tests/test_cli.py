@@ -458,6 +458,24 @@ def test_ls(client: Client):
     assert output == [directory.path, file1.path, file2.path]
 
 
+def test_ls_question_mark_glob(client: Client, minidfs: str):
+    client.mkdirs("/data")
+    for name in ["part-", "part-1.csv", "part-a.csv", "part-ab.csv", "part-b.txt"]:
+        client.create(f"/data/{name}").close()
+
+    output = capture_stdout(lambda: cli_main(["ls", "-C", "/data/part-?.csv"]))
+    assert sorted(output.splitlines()) == ["/data/part-1.csv", "/data/part-a.csv"]
+
+    output = capture_stdout(
+        lambda: cli_main(["ls", "-C", f"{minidfs}/data/part-??.csv#ignored"])
+    )
+    assert output.splitlines() == [f"{minidfs}/data/part-ab.csv"]
+
+    with pytest.raises(FileNotFoundError) as exc:
+        cli_main(["ls", "-C", "/data/part-?"])
+    assert exc.value.args == ("/data/part-?",)
+
+
 def test_mkdir(client: Client):
     cli_main(["mkdir", "/testdir"])
     assert client.get_file_info("/testdir").isdir

@@ -70,6 +70,16 @@ def _path_for_url(url: str) -> str:
     return urlparse(url).path
 
 
+def _glob_for_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.netloc and not parsed.path:
+        return parsed.path
+    # A trailing '?' is a wildcard even when urlparse returns an empty query.
+    if "?" in url.partition("#")[0]:
+        return f"{parsed.path}?{parsed.query}"
+    return parsed.path
+
+
 def _glob_path(client: Client, glob: str) -> list[str]:
     statuses = client.glob_status(glob)
     if len(statuses) == 0:
@@ -598,7 +608,7 @@ def ls(args: Namespace):
 
     for url in args.path:
         client = _client_for_url(url)
-        for path in _glob_path(client, _path_for_url(url)):
+        for path in _glob_path(client, _glob_for_url(url)):
             status = client.get_file_info(path)
 
             prefix = _prefix_for_url(url)
