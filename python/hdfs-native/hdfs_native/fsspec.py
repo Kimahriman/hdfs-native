@@ -12,6 +12,7 @@ from fsspec import AbstractFileSystem
 from fsspec.utils import tokenize
 
 from . import Client, WriteOptions
+from ._paths import strip_url_prefix
 
 if TYPE_CHECKING:
     from . import FileStatus
@@ -54,8 +55,7 @@ class BaseFileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path: str) -> str:
-        url = urllib.parse.urlparse(path)
-        return url.path or cls.root_marker
+        return strip_url_prefix(path) or cls.root_marker
 
     def unstrip_protocol(self, name: str) -> str:
         """Add this filesystem's protocol and authority to a path.

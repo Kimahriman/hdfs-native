@@ -467,13 +467,87 @@ def test_ls_question_mark_glob(client: Client, minidfs: str):
     assert sorted(output.splitlines()) == ["/data/part-1.csv", "/data/part-a.csv"]
 
     output = capture_stdout(
-        lambda: cli_main(["ls", "-C", f"{minidfs}/data/part-??.csv#ignored"])
+        lambda: cli_main(["ls", "-C", f"{minidfs}/data/part-??.csv"])
     )
     assert output.splitlines() == [f"{minidfs}/data/part-ab.csv"]
 
     with pytest.raises(FileNotFoundError) as exc:
+        cli_main(["ls", "-C", f"{minidfs}/data/part-??.csv#ignored"])
+    assert exc.value.args == ("/data/part-??.csv#ignored",)
+
+    with pytest.raises(FileNotFoundError) as exc:
         cli_main(["ls", "-C", "/data/part-?"])
     assert exc.value.args == ("/data/part-?",)
+
+
+def test_commands_preserve_question_marks_and_semicolons(
+    client: Client, minidfs: str, tmp_path: Path
+):
+    client.mkdirs("/wild")
+    with client.create("/wild/part-a.csv") as file:
+        file.write(b"question")
+    pattern = f"{minidfs}/wild/part-?.csv"
+
+    assert capture_stdout(lambda: cli_main(["cat", pattern]), False) == b"question"
+    output = capture_stdout(lambda: cli_main(["ls", "-C", "/wild/part-?.csv"]))
+    assert output.splitlines() == ["/wild/part-a.csv"]
+
+    cli_main(["chmod", "640", "/wild/part-?.csv"])
+    assert client.get_file_info("/wild/part-a.csv").permission == 0o640
+
+    cli_main(["chown", "testuser:testgroup", pattern])
+    status = client.get_file_info("/wild/part-a.csv")
+    assert status.owner == "testuser"
+    assert status.group == "testgroup"
+
+    assert "/wild/part-a.csv" in capture_stdout(lambda: cli_main(["du", "-s", pattern]))
+    assert "/wild/part-a.csv" in capture_stdout(lambda: cli_main(["getfacl", pattern]))
+
+    local_dir = tmp_path / "downloaded"
+    local_dir.mkdir()
+    cli_main(["get", pattern, os.fspath(local_dir)])
+    assert (local_dir / "part-a.csv").read_bytes() == b"question"
+
+    cli_main(["setfacl", "-m", "user:alice:r--", "/wild/part-?.csv"])
+    acl_status = client.get_acl_status("/wild/part-a.csv")
+    assert any(
+        entry.name == "alice" and entry.type == "user" and entry.permissions == "r--"
+        for entry in acl_status.entries
+    )
+
+    cli_main(["touch", "-t", "20240101:000000", pattern])
+    timestamp = int(
+        datetime.strptime("20240101:000000", r"%Y%m%d:%H%M%S").timestamp() * 1000
+    )
+    status = client.get_file_info("/wild/part-a.csv")
+    assert status.modification_time == timestamp
+    assert status.access_time == timestamp
+
+    client.mkdirs("/wild/dest;dir")
+    cli_main(["mv", pattern, f"{minidfs}/wild/dest;dir"])
+    assert client.get_file_info("/wild/dest;dir/part-a.csv").length == len(b"question")
+    cli_main(["rm", "--skip-trash", f"{minidfs}/wild/dest;dir/part-?.csv"])
+    assert_not_exists(client, "/wild/dest;dir/part-a.csv")
+
+    cli_main(["mkdir", "-p", f"{minidfs}/semi;dir/empty;child"])
+    assert client.get_file_info("/semi;dir/empty;child").isdir
+    cli_main(["rmdir", "/semi;dir/empty;child"])
+    assert_not_exists(client, "/semi;dir/empty;child")
+
+    payload = tmp_path / "local;payload"
+    payload.write_bytes(b"semi")
+    cli_main(["put", "--direct", os.fspath(payload), "/semi;dir/part;;"])
+    assert (
+        capture_stdout(lambda: cli_main(["cat", "/semi;dir/part;;"]), False) == b"semi"
+    )
+    output = capture_stdout(
+        lambda: cli_main(["ls", "-C", f"{minidfs}/semi;dir/part;;"])
+    )
+    assert output.splitlines() == [f"{minidfs}/semi;dir/part;;"]
+    cli_main(["touch", "-c", "/semi;dir/missing;part?"])
+    assert_not_exists(client, "/semi;dir/missing;part?")
+    cli_main(["rm", "-r", "--skip-trash", "/semi;dir"])
+    assert_not_exists(client, "/semi;dir")
 
 
 def test_mkdir(client: Client):

@@ -17,6 +17,7 @@ from argcomplete import autocomplete
 
 from hdfs_native import AclEntry, AclStatus, Client, Token
 from hdfs_native._internal import FileStatus, WriteOptions
+from hdfs_native._paths import strip_url_prefix
 from hdfs_native.error import TrashNotEnabled
 
 __all__ = ["main"]
@@ -67,17 +68,7 @@ def _verify_nameservices_match(*urls: str) -> None:
 
 
 def _path_for_url(url: str) -> str:
-    return urlparse(url).path
-
-
-def _glob_for_url(url: str) -> str:
-    parsed = urlparse(url)
-    if parsed.netloc and not parsed.path:
-        return parsed.path
-    # A trailing '?' is a wildcard even when urlparse returns an empty query.
-    if "?" in url.partition("#")[0]:
-        return f"{parsed.path}?{parsed.query}"
-    return parsed.path
+    return strip_url_prefix(url)
 
 
 def _glob_path(client: Client, glob: str) -> list[str]:
@@ -608,7 +599,7 @@ def ls(args: Namespace):
 
     for url in args.path:
         client = _client_for_url(url)
-        for path in _glob_path(client, _glob_for_url(url)):
+        for path in _glob_path(client, _path_for_url(url)):
             status = client.get_file_info(path)
 
             prefix = _prefix_for_url(url)
@@ -915,7 +906,7 @@ def touch(args: Namespace):
                 if args.modification_time:
                     access_time = status.access_time
 
-                client.set_times(path, modification_time, access_time)
+                client.set_times(status.path, modification_time, access_time)
         except FileNotFoundError:
             if args.only_change:
                 return

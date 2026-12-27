@@ -1,13 +1,15 @@
 import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import datetime
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock, patch
 
 import fsspec
 import pytest
 
 from hdfs_native.error import RPCError
-from hdfs_native.fsspec import BaseFileSystem
+from hdfs_native.fsspec import BaseFileSystem, HdfsFileSystem, ViewfsFileSystem
 
 
 def test_config(minidfs: str):
@@ -193,3 +195,72 @@ def test_parsing(minidfs: str):
     assert urlpath == "/path"
 
     assert fs.unstrip_protocol("/path") == f"{minidfs}/path"
+
+
+def _status(path: str, length: int, modified: int):
+    return SimpleNamespace(
+        path=path,
+        isdir=False,
+        length=length,
+        permission=0o644,
+        owner="owner",
+        group="group",
+        modification_time=modified,
+        access_time=modified,
+    )
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+@pytest.mark.parametrize("suffix", [";v=2", ";", ";;"])
+def test_listed_semicolon_path(fs_class, suffix):
+    path = f"/data/part{suffix}"
+    prefix = _status("/data/part", 3, 3000)
+    target = _status(path, 17, 17000)
+    entries = {prefix.path: prefix, path: target}
+
+    with patch("hdfs_native.fsspec.Client") as client:
+        filesystem = fs_class(host="ns", port=8020, skip_instance_cache=True)
+        client.return_value.list_status.return_value = [prefix, target]
+        client.return_value.get_file_info.side_effect = entries.__getitem__
+
+        listed = filesystem.ls("/data")
+        entry = next(item for item in listed if item["name"] == path)
+        uri = f"{filesystem.protocol}://ns:8020{path}"
+        assert filesystem.info(path) == entry == filesystem.info(uri)
+        assert filesystem.modified(path) == datetime.fromtimestamp(17)
+        assert filesystem.unstrip_protocol(path) == uri
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+def test_strip_protocol_parameters(fs_class):
+    preserved = "/part;v=2?x=1#frag"
+    assert fs_class._strip_protocol(preserved) == preserved
+    assert fs_class._strip_protocol(f"https://ns{preserved}") == preserved
+    assert fs_class._strip_protocol("hdfs://host") == "/"
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+def test_question_mark_glob_lists_parent(fs_class):
+    with patch("hdfs_native.fsspec.Client"):
+        filesystem = fs_class(host="ns", port=8020, skip_instance_cache=True)
+        filesystem.find = Mock(return_value={})
+
+        assert filesystem.glob(f"{filesystem.protocol}://ns:8020/data/part-?.csv") == []
+
+        assert filesystem.find.call_args.args[0] == "/data/"
+        assert filesystem.find.call_args.kwargs["detail"] is True
+
+
+@pytest.mark.parametrize("fs_class", [HdfsFileSystem, ViewfsFileSystem])
+@pytest.mark.parametrize("path", ["/data/part;v=2", "/data/part#frag", "/data/part;;"])
+def test_semicolon_and_hash_paths_stay_literal(fs_class, path):
+    status = _status(path, 4, 4000)
+    with patch("hdfs_native.fsspec.Client") as client:
+        filesystem = fs_class(host="ns", port=8020, skip_instance_cache=True)
+        client.return_value.get_file_info.return_value = status
+        client.return_value.list_status.side_effect = AssertionError(
+            "literal path should not be listed"
+        )
+
+        assert filesystem.glob(f"{filesystem.protocol}://ns:8020{path}") == [path]
+        client.return_value.get_file_info.assert_called_with(path)
