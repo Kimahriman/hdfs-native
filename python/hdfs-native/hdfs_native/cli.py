@@ -16,7 +16,7 @@ from argcomplete import autocomplete
 
 from hdfs_native import AclEntry, AclStatus, Client, Token
 from hdfs_native._internal import FileStatus, WriteOptions
-from hdfs_native._paths import Endpoint, split_path
+from hdfs_native.util import Endpoint, split_path
 from hdfs_native.error import TrashNotEnabled
 
 __all__ = ["main"]

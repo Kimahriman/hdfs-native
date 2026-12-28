@@ -11,7 +11,7 @@ from fsspec import AbstractFileSystem
 from fsspec.utils import tokenize
 
 from . import Client, WriteOptions
-from ._paths import Endpoint, split_path
+from .util import Endpoint, split_path
 
 if TYPE_CHECKING:
     from . import FileStatus

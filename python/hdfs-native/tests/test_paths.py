@@ -5,7 +5,7 @@ import fsspec
 import pytest
 
 from hdfs_native import cli
-from hdfs_native._paths import Endpoint, split_path
+from hdfs_native.util import Endpoint, split_path
 from hdfs_native.fsspec import HdfsFileSystem, ViewfsFileSystem
 
 
