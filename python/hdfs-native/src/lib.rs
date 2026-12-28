@@ -131,11 +131,19 @@ struct PyContentSummary {
     /// Number of directories.
     directory_count: u64,
     /// Namespace quota, or `-1` when unset.
-    quota: u64,
+    quota: i128,
     /// Total space consumed in bytes.
     space_consumed: u64,
     /// Space quota in bytes, or `-1` when unset.
-    space_quota: u64,
+    space_quota: i128,
+}
+
+// Hadoop encodes an unset quota (-1) as uint64. Preserve every other value.
+fn python_quota(quota: u64) -> i128 {
+    match quota {
+        u64::MAX => -1,
+        value => i128::from(value),
+    }
 }
 
 impl From<ContentSummary> for PyContentSummary {
@@ -144,9 +152,9 @@ impl From<ContentSummary> for PyContentSummary {
             length: value.length,
             file_count: value.file_count,
             directory_count: value.directory_count,
-            quota: value.quota,
+            quota: python_quota(value.quota),
             space_consumed: value.space_consumed,
-            space_quota: value.space_quota,
+            space_quota: python_quota(value.space_quota),
         }
     }
 }
@@ -1029,4 +1037,24 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NoSASLMechanism", m.py().get_type::<NoSASLMechanism>())?;
     m.add("XmlParseError", m.py().get_type::<XmlParseError>())?;
     Ok(())
+}
+
+#[test]
+fn content_summary_converts_only_unset_quotas() {
+    let large = u64::MAX - 1;
+    for (quota, space_quota, expected) in [
+        (u64::MAX, 0, (-1, 0)),
+        (128, u64::MAX, (128, -1)),
+        (large, large, (i128::from(large), i128::from(large))),
+    ] {
+        let summary = PyContentSummary::from(ContentSummary {
+            length: 37,
+            file_count: 2,
+            directory_count: 1,
+            quota,
+            space_consumed: 111,
+            space_quota,
+        });
+        assert_eq!((summary.quota, summary.space_quota), expected);
+    }
 }

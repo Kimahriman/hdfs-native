@@ -17,6 +17,17 @@ async def test_get_delegation_tokens_with_simple_auth(
     await async_client.cancel_delegation_token(async_token)
 
 
+@pytest.mark.asyncio
+async def test_unset_content_summary_quotas(client: Client, async_client: AsyncClient):
+    client.mkdirs("/no-quota")
+    for summary in (
+        client.get_content_summary("/no-quota"),
+        await async_client.get_content_summary("/no-quota"),
+    ):
+        assert summary.quota == -1
+        assert summary.space_quota == -1
+
+
 def test_sync(client: Client):
     client.create("/testfile").close()
     file_info = client.get_file_info("/testfile")
