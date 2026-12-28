@@ -3,7 +3,6 @@ import posixpath
 import secrets
 import shutil
 import time
-import urllib.parse
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -12,6 +11,7 @@ from fsspec import AbstractFileSystem
 from fsspec.utils import tokenize
 
 from . import Client, WriteOptions
+from .util import Endpoint, split_path
 
 if TYPE_CHECKING:
     from . import FileStatus
@@ -40,12 +40,11 @@ class BaseFileSystem(AbstractFileSystem):
         super().__init__(host, port, *args, **storage_options)
         self.host = host
         self.port = port
-        url = f"{self.protocol}://"
-        if host:
-            url += host
-            if port:
-                url += f":{port}"
-        self.client = Client(url, storage_options)
+        protocol = self.protocol
+        self._prefix = Endpoint(
+            protocol if isinstance(protocol, str) else protocol[0], host, port
+        ).prefix
+        self.client = Client(self._prefix, storage_options)
 
     @property
     def fsid(self):
@@ -54,8 +53,8 @@ class BaseFileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path: str) -> str:
-        url = urllib.parse.urlparse(path)
-        return url.path or cls.root_marker
+        _, name = split_path(path)
+        return name or cls.root_marker
 
     def unstrip_protocol(self, name: str) -> str:
         """Add this filesystem's protocol and authority to a path.
@@ -66,20 +65,14 @@ class BaseFileSystem(AbstractFileSystem):
         Returns:
             The fully qualified path.
         """
-        path = self._strip_protocol(name)
-
-        url = f"{self.protocol}://"
-        if self.host:
-            url += self.host
-            if self.port:
-                url += f":{self.port}"
-
-        return f"{url}{path}"
+        return self._prefix + self._strip_protocol(name)
 
     @staticmethod
     def _get_kwargs_from_urls(path):
-        url = urllib.parse.urlparse(path)
-        return {"host": url.hostname, "port": url.port}
+        endpoint, _ = split_path(path)
+        if endpoint is None:
+            return {"host": None, "port": None}
+        return {"host": endpoint.host, "port": endpoint.port}
 
     def _convert_file_status(self, file_status: "FileStatus") -> dict:
         return {
@@ -182,7 +175,9 @@ class BaseFileSystem(AbstractFileSystem):
             if maxdepth is not None:
                 raise NotImplementedError("maxdepth is not supported with total")
 
-            content_summary = self.client.get_content_summary(path)
+            content_summary = self.client.get_content_summary(
+                self._strip_protocol(path)
+            )
             return content_summary.length
         else:
             return super().du(path, total, maxdepth, withdirs, **kwargs)
