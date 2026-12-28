@@ -5,8 +5,8 @@ import fsspec
 import pytest
 
 from hdfs_native import cli
-from hdfs_native.util import Endpoint, split_path
 from hdfs_native.fsspec import HdfsFileSystem, ViewfsFileSystem
+from hdfs_native.util import Endpoint, split_path
 
 
 @pytest.mark.parametrize(
