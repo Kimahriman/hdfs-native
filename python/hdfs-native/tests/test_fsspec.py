@@ -2,12 +2,57 @@ import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import cast
+from unittest.mock import call, patch
 
 import fsspec
 import pytest
 
 from hdfs_native.error import RPCError
-from hdfs_native.fsspec import BaseFileSystem
+from hdfs_native.fsspec import BaseFileSystem, HdfsFileSystem, ViewfsFileSystem
+
+
+@pytest.fixture(params=[HdfsFileSystem, ViewfsFileSystem])
+def mock_fs(request):
+    with patch("hdfs_native.fsspec.Client"):
+        yield request.param(host="ns", skip_instance_cache=True)
+
+
+@pytest.mark.parametrize("keys", [["a"], ["b", "a"]])
+def test_mapper_delitems(mock_fs, keys):
+    mock_fs.get_mapper("/store").delitems(keys)
+    assert mock_fs.client.delete.call_args_list == [
+        call(f"/store/{key}", False) for key in keys
+    ]
+
+
+def test_rm_paths(mock_fs):
+    mock_fs.rm([f"{mock_fs.protocol}://ns/b;v?#", "/a"], recursive=True)
+    assert mock_fs.client.delete.call_args_list == [
+        call("/b;v?#", True),
+        call("/a", True),
+    ]
+
+
+def test_rm_paths_stops_on_error(mock_fs):
+    mock_fs.client.delete.side_effect = [True, PermissionError("/b")]
+    with pytest.raises(PermissionError, match="/b"):
+        mock_fs.rm(["/a", "/b", "/c"])
+    assert mock_fs.client.delete.call_args_list == [
+        call("/a", False),
+        call("/b", False),
+    ]
+
+
+def test_rm_paths_rejects_maxdepth_before_deleting(mock_fs):
+    with pytest.raises(NotImplementedError, match="maxdepth"):
+        mock_fs.rm(["/a", "/b"], recursive=True, maxdepth=0)
+    mock_fs.client.delete.assert_not_called()
+
+
+def test_rm_paths_rejects_implicit_root_before_deleting(mock_fs):
+    with pytest.raises(ValueError):
+        mock_fs.rm(["/a", f"{mock_fs.protocol}://ns"], recursive=True)
+    mock_fs.client.delete.assert_not_called()
 
 
 def test_config(minidfs: str):
