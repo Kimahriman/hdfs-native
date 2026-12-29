@@ -445,6 +445,7 @@ def test_ls(client: Client):
         assert groups[0][1] == expected
 
     check_output(["ls", "/"], [directory, file1, file2])
+    check_output(["ls", "-r", "/"], [file2, file1, directory])
     check_output(["ls", "-t", "/"], [directory, file2, file1])
     check_output(["ls", "-r", "-t", "/"], [file1, file2, directory])
     check_output(["ls", "-S", "/"], [file2, file1, directory])
@@ -456,6 +457,21 @@ def test_ls(client: Client):
 
     output = capture_stdout(lambda: cli_main(["ls", "-C", "/"])).strip().split("\n")
     assert output == [directory.path, file1.path, file2.path]
+
+
+def test_ls_reverse_paths(client: Client, minidfs: str):
+    client.mkdirs("/dir")
+    client.create("/dir/a").close()
+    client.create("/dir/b").close()
+
+    def paths(*args: str) -> list[str]:
+        return capture_stdout(
+            lambda: cli_main(["ls", "-C", "--reverse", *args])
+        ).splitlines()
+
+    assert paths(f"{minidfs}/dir") == [f"{minidfs}/dir/b", f"{minidfs}/dir/a"]
+    assert paths("-R", "/dir") == ["/dir/a", "/dir/b"]
+    assert paths("/d*") == ["/dir/a", "/dir/b"]
 
 
 def test_mkdir(client: Client):
