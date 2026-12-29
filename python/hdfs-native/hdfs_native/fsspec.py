@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from fsspec import AbstractFileSystem
 from fsspec.utils import tokenize
 
-from . import Client, WriteOptions
+from . import Client, FileReader, WriteOptions
 from .util import Endpoint, split_path
 
 if TYPE_CHECKING:
@@ -226,6 +226,33 @@ class BaseFileSystem(AbstractFileSystem):
             self._strip_protocol(path2),
             kwargs.get("overwrite", True),
         )
+
+    def cat_file(self, path, start=None, end=None, **kwargs) -> bytes:
+        """Read a byte range without seeking past the native reader's EOF.
+
+        Args:
+            path: HDFS path to read.
+            start: Inclusive byte offset. Negative offsets count from EOF.
+            end: Exclusive byte offset. Negative offsets count from EOF.
+            **kwargs: Options forwarded to ``open``.
+
+        Returns:
+            The requested bytes, or empty bytes if the range starts at or past EOF.
+        """
+        if start is None or start <= 0:
+            return super().cat_file(path, start=start, end=end, **kwargs)
+
+        with self.open(path, "rb", **kwargs) as f:
+            # Only compare native offsets. A decompressor has its own byte positions.
+            reader = f.raw if isinstance(f, io.BufferedReader) else f
+            if isinstance(reader, FileReader) and start >= reader.size:
+                return b""
+            f.seek(start)
+            if end is None:
+                return f.read()
+            if end < 0:
+                end = f.size + end
+            return f.read(end - f.tell())
 
     def cp_file(self, path1, path2, **kwargs):
         """Copy a file to another HDFS path.
