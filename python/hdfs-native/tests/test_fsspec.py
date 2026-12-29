@@ -130,6 +130,26 @@ class TestFsspecBase(ABC):
                 if fs.exists(path):
                     fs.rm(path, recursive=True)
 
+    @pytest.mark.parametrize("on_error", [None, "raise"])
+    def test_cp_recursive(self, fs: BaseFileSystem, on_error):
+        try:
+            fs.mkdir("/tree/src/empty")
+            fs.write_bytes("/tree/src/nested/part", b"data")
+
+            fs.copy("/tree/src", "/tree/dst", recursive=True, on_error=on_error)
+            assert fs.isdir("/tree/dst/empty")
+            assert fs.read_bytes("/tree/dst/nested/part") == b"data"
+
+            fs.copy("/tree/src/empty", "/tree/out", recursive=True, on_error=on_error)
+            assert fs.isdir("/tree/out")
+        finally:
+            fs.rm("/tree", recursive=True)
+
+    def test_cp_missing(self, fs: BaseFileSystem):
+        with pytest.raises(FileNotFoundError):
+            fs.cp_file("/missing", "/cp_dst")
+        assert not fs.exists("/cp_dst")
+
     def test_listing(self, fs: BaseFileSystem):
         fs.mkdir("/testdir")
 
