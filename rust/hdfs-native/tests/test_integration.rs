@@ -850,7 +850,11 @@ mod test {
         assert_eq!(statuses.len(), 1);
 
         let statuses = client.glob_status("/dir/{nested/file*,file*}").await?;
-        assert_eq!(statuses.len(), 3);
+        let paths: Vec<_> = statuses.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/dir/file1", "/dir/nested/file2", "/dir/nested/file3"]
+        );
 
         let statuses = client.glob_status("/*/nonexistent/*").await?;
         assert_eq!(statuses.len(), 0);
