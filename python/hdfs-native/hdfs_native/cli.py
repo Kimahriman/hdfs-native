@@ -305,21 +305,19 @@ def get(args: Namespace):
             preserve=args.preserve,
         )
     else:
-        with ThreadPoolExecutor(args.threads) as executor:
-            futures = []
-            for client, path in paths:
-                filename = os.path.basename(path)
+        # Keep source order for each destination while downloading distinct files in parallel.
+        downloads: dict[str, list[tuple[Client, str]]] = defaultdict(list)
+        for client, path in paths:
+            downloads[os.path.join(dst, os.path.basename(path))].append((client, path))
 
-                futures.append(
-                    executor.submit(
-                        _download_file,
-                        client,
-                        path,
-                        os.path.join(dst, filename),
-                        force=args.force,
-                        preserve=args.preserve,
-                    )
+        def download_to(local_dst: str) -> None:
+            for client, path in downloads[local_dst]:
+                _download_file(
+                    client, path, local_dst, force=args.force, preserve=args.preserve
                 )
+
+        with ThreadPoolExecutor(args.threads) as executor:
+            futures = [executor.submit(download_to, dest) for dest in downloads]
 
             # Iterate to raise any exceptions thrown
             for f in as_completed(futures):

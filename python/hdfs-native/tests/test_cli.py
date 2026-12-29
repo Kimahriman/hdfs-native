@@ -228,13 +228,43 @@ def test_get(client: Client, monkeypatch: pytest.MonkeyPatch):
         cli_main(["get", "/testfile", "/testfile2", "notadir"])
 
     with TemporaryDirectory() as tmp_dir:
-        cli_main(["get", "/testfile", "/testfile2", tmp_dir])
+        cli_main(["get", "-t", "2", "/testfile", "/testfile2", tmp_dir])
 
         with open(os.path.join(tmp_dir, "testfile"), "rb") as file:
             assert file.read() == data
 
         with open(os.path.join(tmp_dir, "testfile2"), "rb") as file:
             assert file.read() == data
+
+
+@pytest.mark.parametrize(
+    ("command", "sources"),
+    [
+        ("get", ["/day1/part", "/day2/part"]),
+        ("copyToLocal", ["/day*/part"]),
+    ],
+)
+def test_get_duplicate_destination(
+    client: Client, tmp_path: Path, command: str, sources: list[str]
+):
+    first, last = b"first\nrow\n", b"second\n"
+    for path, data in [("/day1/part", first), ("/day2/part", last)]:
+        with client.create(path) as file:
+            file.write(data)
+
+    args = [*sources, str(tmp_path)]
+    target = tmp_path / "part"
+    with pytest.raises(FileExistsError, match="--force"):
+        cli_main([command, "-t", "2", *args])
+    assert target.read_bytes() == first
+
+    target.write_bytes(b"existing")
+    with pytest.raises(FileExistsError, match="--force"):
+        cli_main([command, "-t", "2", *args])
+    assert target.read_bytes() == b"existing"
+
+    cli_main([command, "-t", "2", "-f", *args])
+    assert target.read_bytes() == last
 
 
 def test_getfacl(client: Client):
