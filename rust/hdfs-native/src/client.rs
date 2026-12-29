@@ -1689,20 +1689,23 @@ pub struct ContentSummary {
     pub length: u64,
     pub file_count: u64,
     pub directory_count: u64,
-    pub quota: u64,
+    /// Namespace quota, or `None` when unset.
+    pub quota: Option<u64>,
     pub space_consumed: u64,
-    pub space_quota: u64,
+    /// Space quota in bytes, or `None` when unset.
+    pub space_quota: Option<u64>,
 }
 
 impl From<ContentSummaryProto> for ContentSummary {
     fn from(value: ContentSummaryProto) -> Self {
+        // Hadoop encodes an unset quota (-1) as uint64.
         ContentSummary {
             length: value.length,
             file_count: value.file_count,
             directory_count: value.directory_count,
-            quota: value.quota,
+            quota: (value.quota != u64::MAX).then_some(value.quota),
             space_consumed: value.space_consumed,
-            space_quota: value.space_quota,
+            space_quota: (value.space_quota != u64::MAX).then_some(value.space_quota),
         }
     }
 }
@@ -1726,7 +1729,7 @@ mod test {
         proto::hdfs,
     };
 
-    use super::{Client, MountLink, MountTable};
+    use super::{Client, ContentSummary, MountLink, MountTable};
 
     static RT: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
@@ -1740,6 +1743,27 @@ mod test {
         )
         .unwrap();
         Arc::new(NamenodeProtocol::new(proxy, RT.handle().clone()))
+    }
+
+    #[test]
+    fn test_content_summary_quotas() {
+        let large = u64::MAX - 1;
+        for (quota, space_quota, expected) in [
+            (u64::MAX, u64::MAX, (None, None)),
+            (u64::MAX, 0, (None, Some(0))),
+            (0, u64::MAX, (Some(0), None)),
+            (large, 4096, (Some(large), Some(4096))),
+            (128, large, (Some(128), Some(large))),
+        ] {
+            let summary = ContentSummary::from(hdfs::ContentSummaryProto {
+                quota,
+                space_quota,
+                space_consumed: u64::MAX,
+                ..Default::default()
+            });
+            assert_eq!((summary.quota, summary.space_quota), expected);
+            assert_eq!(summary.space_consumed, u64::MAX);
+        }
     }
 
     #[test]

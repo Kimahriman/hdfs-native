@@ -130,20 +130,12 @@ struct PyContentSummary {
     file_count: u64,
     /// Number of directories.
     directory_count: u64,
-    /// Namespace quota, or `-1` when unset.
-    quota: i128,
+    /// Namespace quota, or `None` when unset.
+    quota: Option<u64>,
     /// Total space consumed in bytes.
     space_consumed: u64,
-    /// Space quota in bytes, or `-1` when unset.
-    space_quota: i128,
-}
-
-// Hadoop encodes an unset quota (-1) as uint64. Preserve every other value.
-fn python_quota(quota: u64) -> i128 {
-    match quota {
-        u64::MAX => -1,
-        value => i128::from(value),
-    }
+    /// Space quota in bytes, or `None` when unset.
+    space_quota: Option<u64>,
 }
 
 impl From<ContentSummary> for PyContentSummary {
@@ -152,9 +144,9 @@ impl From<ContentSummary> for PyContentSummary {
             length: value.length,
             file_count: value.file_count,
             directory_count: value.directory_count,
-            quota: python_quota(value.quota),
+            quota: value.quota,
             space_consumed: value.space_consumed,
-            space_quota: python_quota(value.space_quota),
+            space_quota: value.space_quota,
         }
     }
 }
@@ -163,14 +155,17 @@ impl From<ContentSummary> for PyContentSummary {
 impl PyContentSummary {
     /// Return a dataclass-esque format for the repr
     fn __repr__(&self) -> String {
+        let format_quota = |quota: Option<u64>| {
+            quota.map_or_else(|| "None".to_string(), |value| value.to_string())
+        };
         format!(
             "ContentSummary(length={}, file_count={}, directory_count={}, quota={}, space_consumed={}, space_quota={})",
             self.length,
             self.file_count,
             self.directory_count,
-            self.quota,
+            format_quota(self.quota),
             self.space_consumed,
-            self.space_quota,
+            format_quota(self.space_quota),
         )
     }
 }
@@ -1040,21 +1035,17 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[test]
-fn content_summary_converts_only_unset_quotas() {
-    let large = u64::MAX - 1;
-    for (quota, space_quota, expected) in [
-        (u64::MAX, 0, (-1, 0)),
-        (128, u64::MAX, (128, -1)),
-        (large, large, (i128::from(large), i128::from(large))),
-    ] {
-        let summary = PyContentSummary::from(ContentSummary {
-            length: 37,
-            file_count: 2,
-            directory_count: 1,
-            quota,
-            space_consumed: 111,
-            space_quota,
-        });
-        assert_eq!((summary.quota, summary.space_quota), expected);
-    }
+fn content_summary_repr_uses_python_quotas() {
+    let summary = PyContentSummary::from(ContentSummary {
+        length: 37,
+        file_count: 2,
+        directory_count: 1,
+        quota: Some(0),
+        space_consumed: 111,
+        space_quota: None,
+    });
+    assert_eq!(
+        summary.__repr__(),
+        "ContentSummary(length=37, file_count=2, directory_count=1, quota=0, space_consumed=111, space_quota=None)"
+    );
 }

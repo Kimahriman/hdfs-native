@@ -24,8 +24,8 @@ async def test_unset_content_summary_quotas(client: Client, async_client: AsyncC
         client.get_content_summary("/no-quota"),
         await async_client.get_content_summary("/no-quota"),
     ):
-        assert summary.quota == -1
-        assert summary.space_quota == -1
+        assert summary.quota is None
+        assert summary.space_quota is None
 
 
 def test_sync(client: Client):
