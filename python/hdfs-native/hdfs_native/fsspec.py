@@ -228,14 +228,19 @@ class BaseFileSystem(AbstractFileSystem):
         )
 
     def cp_file(self, path1, path2, **kwargs):
-        """Copy a file to another HDFS path.
+        """Copy a file or create the destination directory for a recursive copy.
 
         Args:
-            path1: Source HDFS file path.
-            path2: Destination HDFS file path.
+            path1: Source HDFS path.
+            path2: Destination HDFS path.
             **kwargs: Additional fsspec options, accepted for interface compatibility.
         """
-        with self._open(self._strip_protocol(path1), "rb") as lstream:
+        src = self._strip_protocol(path1)
+        if self.client.get_file_info(src).isdir:
+            self.makedirs(path2, exist_ok=True)
+            return
+
+        with self._open(src, "rb") as lstream:
             dst = self._strip_protocol(path2)
             # Hidden temporary file next to the destination, so the final rename
             # stays within one directory.
