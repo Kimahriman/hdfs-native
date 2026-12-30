@@ -515,14 +515,16 @@ def ls(args: Namespace):
     def print_files(
         parsed: list[dict[str, int | str]],
         widths: dict[str, int] | None = None,
-        *,
-        reverse_default: bool = False,
     ):
         if args.sort_time:
             parsed = sorted(parsed, key=lambda x: x["time"], reverse=not args.reverse)
         elif args.sort_size:
             parsed = sorted(parsed, key=lambda x: x["length"], reverse=not args.reverse)
-        elif reverse_default:
+        elif (
+            args.reverse
+            and not args.recursive
+            and not any(c in pattern for c in "*?[{")
+        ):
             parsed.reverse()
 
         def format(
@@ -569,12 +571,7 @@ def ls(args: Namespace):
                     print(f"Found {len(parsed)} items")
 
                 widths = _get_widths(parsed)
-                reverse_default = (
-                    args.reverse
-                    and not args.recursive
-                    and not any(c in pattern for c in "*?[{")
-                )
-                print_files(parsed, widths, reverse_default=reverse_default)
+                print_files(parsed, widths)
             else:
                 print_files([parse_status(status, prefix)])
 
