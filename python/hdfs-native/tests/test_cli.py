@@ -62,6 +62,21 @@ def test_cat(client: Client):
         cli_main(["cat", "/nonexistent"])
 
 
+def test_cat_glob_order(client: Client):
+    for name, data in [("a", b"A"), ("a-b", b"B"), ("c", b"C")]:
+        with client.create(f"/dataset/{name}/part") as file:
+            file.write(data)
+
+    # The '-' in a-b/part sorts before the '/' in a/part.
+    output = capture_stdout(lambda: cli_main(["cat", "/dataset/*/part"]), False)
+    assert output == b"BAC"
+
+    output = capture_stdout(
+        lambda: cli_main(["cat", "/dataset/c/part", "/dataset/a/part"]), False
+    )
+    assert output == b"CA"
+
+
 def test_chmod(client: Client):
     with pytest.raises(FileNotFoundError):
         cli_main(["chmod", "755", "/testfile"])
