@@ -49,10 +49,22 @@ def test_rm_paths_rejects_maxdepth_before_deleting(mock_fs):
     mock_fs.client.delete.assert_not_called()
 
 
-def test_rm_paths_rejects_implicit_root_before_deleting(mock_fs):
+@pytest.mark.parametrize("as_list", [False, True], ids=["single", "list"])
+@pytest.mark.parametrize("qualified", [False, True], ids=["bare", "uri"])
+def test_rm_paths_rejects_implicit_root_before_deleting(mock_fs, as_list, qualified):
+    path = f"{mock_fs.protocol}://ns" if qualified else ""
     with pytest.raises(ValueError):
-        mock_fs.rm(["/a", f"{mock_fs.protocol}://ns"], recursive=True)
+        mock_fs.rm(["/a", path] if as_list else path, recursive=True)
     mock_fs.client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["single", "list"])
+@pytest.mark.parametrize("name", ["/", "/dir/file"])
+@pytest.mark.parametrize("qualified", [False, True], ids=["bare", "uri"])
+def test_rm_paths_with_explicit_path(mock_fs, as_list, name, qualified):
+    path = f"{mock_fs.protocol}://ns{name}" if qualified else name
+    mock_fs.rm([path] if as_list else path, recursive=True)
+    mock_fs.client.delete.assert_called_once_with(name, True)
 
 
 def test_config(minidfs: str):

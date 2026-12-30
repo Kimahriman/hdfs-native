@@ -273,19 +273,17 @@ class BaseFileSystem(AbstractFileSystem):
         Raises:
             NotImplementedError: If ``maxdepth`` is specified.
             TypeError: If the path list is empty.
-            ValueError: If a list entry has no path.
+            ValueError: If any path is empty. Use an explicit ``/`` for the root.
         """
         if maxdepth is not None:
             raise NotImplementedError("maxdepth is not supported")
-        if isinstance(path, list):
-            if not path:
-                raise TypeError("Expected a path or a non-empty list of paths")
-            # Validate the whole batch without turning an empty path into "/".
-            paths = [split_path(item)[1] for item in path]
-            if "" in paths:
-                raise ValueError("Each entry must have a path")
-        else:
-            paths = [self._strip_protocol(path)]
+        entries = path if isinstance(path, list) else [path]
+        if not entries:
+            raise TypeError("Expected a path or a non-empty list of paths")
+        # Validate the whole batch without turning an empty path into "/".
+        paths = [split_path(item)[1] for item in entries]
+        if "" in paths:
+            raise ValueError("Each entry must have a path")
         for name in paths:
             self.client.delete(name, recursive)
 
