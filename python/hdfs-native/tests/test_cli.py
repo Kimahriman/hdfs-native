@@ -470,8 +470,8 @@ def test_ls_reverse_paths(client: Client, minidfs: str):
         ).splitlines()
 
     assert paths(f"{minidfs}/dir") == [f"{minidfs}/dir/b", f"{minidfs}/dir/a"]
-    assert paths("-R", "/dir") == ["/dir/a", "/dir/b"]
-    assert paths("/d*") == ["/dir/a", "/dir/b"]
+    assert paths("-R", "/dir") == ["/dir/b", "/dir/a"]
+    assert paths("/d*") == ["/dir/b", "/dir/a"]
 
 
 def test_mkdir(client: Client):

@@ -520,11 +520,7 @@ def ls(args: Namespace):
             parsed = sorted(parsed, key=lambda x: x["time"], reverse=not args.reverse)
         elif args.sort_size:
             parsed = sorted(parsed, key=lambda x: x["length"], reverse=not args.reverse)
-        elif (
-            args.reverse
-            and not args.recursive
-            and not any(c in pattern for c in "*?[{")
-        ):
+        elif args.reverse:
             parsed.reverse()
 
         def format(
