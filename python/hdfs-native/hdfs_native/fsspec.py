@@ -260,20 +260,32 @@ class BaseFileSystem(AbstractFileSystem):
         """
         self.client.delete(self._strip_protocol(path), False)
 
-    def rm(self, path: str, recursive=False, maxdepth: int | None = None) -> None:
-        """Remove a file or directory.
+    def rm(
+        self, path: str | list[str], recursive=False, maxdepth: int | None = None
+    ) -> None:
+        """Remove files or directories in order, stopping at the first error.
 
         Args:
-            path: HDFS path to remove.
+            path: A single HDFS path or a non-empty list of paths on this filesystem.
             recursive: Whether to recursively remove a directory's contents.
             maxdepth: Unsupported; must be ``None``.
 
         Raises:
             NotImplementedError: If ``maxdepth`` is specified.
+            TypeError: If the path list is empty.
+            ValueError: If any path is empty. Use an explicit ``/`` for the root.
         """
         if maxdepth is not None:
             raise NotImplementedError("maxdepth is not supported")
-        self.client.delete(self._strip_protocol(path), recursive)
+        entries = path if isinstance(path, list) else [path]
+        if not entries:
+            raise TypeError("Expected a path or a non-empty list of paths")
+        # Validate the whole batch without turning an empty path into "/".
+        paths = [split_path(item)[1] for item in entries]
+        if "" in paths:
+            raise ValueError("Each entry must have a path")
+        for name in paths:
+            self.client.delete(name, recursive)
 
     def rm_file(self, path: str):
         """Remove a file.
