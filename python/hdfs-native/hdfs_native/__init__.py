@@ -143,12 +143,17 @@ class FileReader(io.RawIOBase):
         Raises:
             TypeError: If the buffer is read-only or not C-contiguous.
         """
-        with memoryview(buf).cast("B") as view:
+        with memoryview(buf) as view:
             if view.readonly:
                 raise TypeError("readinto() requires a writable buffer")
-            data = self.read(len(view))
-            view[: len(data)] = data
-            return len(data)
+            if not view.c_contiguous:
+                raise TypeError("readinto() requires a C-contiguous buffer")
+            if view.nbytes == 0:
+                return 0
+            with view.cast("B") as dest:
+                data = self.read(len(dest))
+                dest[: len(data)] = data
+                return len(data)
 
     def readall(self) -> bytes:
         """Read all remaining bytes from the current position.

@@ -1,3 +1,5 @@
+import array
+import ctypes
 import os
 import urllib.parse
 from abc import ABC, abstractmethod
@@ -106,6 +108,25 @@ class TestFsspecBase(ABC):
                 assert buf == b"bcdef"
         finally:
             fs.rm("/buffered")
+
+    @pytest.mark.parametrize("block_size", [None, 4])
+    def test_readinto_buffers(self, fs: BaseFileSystem, block_size: int | None):
+        buf = array.array("I", [0, 0])
+        data = bytes(range(len(buf) * buf.itemsize))
+        fs.write_bytes("/readinto", data)
+        try:
+            with fs.open("/readinto", "rb", block_size=block_size) as file:
+                empty = ((ctypes.c_ubyte * 5) * 0)()
+                assert file.readinto(empty) == 0
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(b""))
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(bytearray(4))[::2])
+                assert file.tell() == 0
+                assert file.readinto(buf) == len(data)
+                assert buf.tobytes() == data
+        finally:
+            fs.rm("/readinto")
 
     def test_mv_replaces_destination(self, fs: BaseFileSystem):
         try:
