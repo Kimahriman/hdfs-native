@@ -1,3 +1,6 @@
+import array
+import ctypes
+import os
 import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import datetime
@@ -135,6 +138,52 @@ class TestFsspecBase(ABC):
 
         fs.rm("/test")
         fs.rm("/test3")
+
+    @pytest.mark.parametrize("block_size", [None, 4])
+    def test_read_and_seek(self, fs: BaseFileSystem, block_size: int | None):
+        fs.write_bytes("/buffered", b"abcdef")
+        try:
+            with fs.open("/buffered", "rb", block_size=block_size) as file:
+                assert file.read(2) == b"ab"
+                assert file.tell() == 2
+                # Seek relative to the caller's position, even after read-ahead.
+                assert file.seek(-1, os.SEEK_CUR) == 1
+                assert file.read(2) == b"bc"
+                assert file.seek(-2, os.SEEK_END) == 4
+                assert file.tell() == 4
+
+                buf = bytearray(b"-----")
+                assert file.readinto(bytearray()) == 0
+                assert file.readinto(memoryview(buf)[1:4]) == 2
+                assert buf == b"-ef--"
+                assert file.readinto(buf) == 0
+                assert file.read(1) == b""
+                assert file.seek(1) == 1
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(b"x"))
+                assert file.readinto(buf) == 5
+                assert buf == b"bcdef"
+        finally:
+            fs.rm("/buffered")
+
+    @pytest.mark.parametrize("block_size", [None, 4])
+    def test_readinto_buffers(self, fs: BaseFileSystem, block_size: int | None):
+        buf = array.array("I", [0, 0])
+        data = bytes(range(len(buf) * buf.itemsize))
+        fs.write_bytes("/readinto", data)
+        try:
+            with fs.open("/readinto", "rb", block_size=block_size) as file:
+                empty = ((ctypes.c_ubyte * 5) * 0)()
+                assert file.readinto(empty) == 0
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(b""))
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(bytearray(4))[::2])
+                assert file.tell() == 0
+                assert file.readinto(buf) == len(data)
+                assert buf.tobytes() == data
+        finally:
+            fs.rm("/readinto")
 
     def test_mv_replaces_destination(self, fs: BaseFileSystem):
         try:
