@@ -1718,11 +1718,8 @@ mod test {
     use crate::{
         client::ClientBuilder,
         config::Configuration,
-        datanode::fake_datanode::{block_packets, counting_datanode, fake_namenode},
-        namenode::{
-            protocol::{LeaseTracker, NamenodeProtocol},
-            proxy::NameServiceProxy,
-        },
+        datanode::fake_datanode::{block_packets, counting_datanode, fake_namenode, serve_rpc},
+        namenode::{protocol::NamenodeProtocol, proxy::NameServiceProxy},
         proto::hdfs,
     };
 
@@ -2115,6 +2112,36 @@ mod test {
     }
 
     #[tokio::test]
+    async fn lease_renewal_stops_after_last_writer_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("hdfs://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            serve_rpc(socket, Default::default(), Default::default()).await;
+        });
+        let client = ClientBuilder::new()
+            .with_url(&url)
+            .with_config_dir(MISSING_CONF_DIR)
+            .build()
+            .unwrap();
+        let protocol = Arc::downgrade(&client.mount_table.fallback.protocol);
+        let mut writer = client
+            .create("/file", super::WriteOptions::default())
+            .await
+            .unwrap();
+        drop(client);
+
+        // The writer still needs the protocol, even after the client is gone.
+        writer.close().await.unwrap();
+        drop(writer);
+        assert!(protocol.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("lease renewal kept the NameNode connection open")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn clients_do_not_share_datanode_connections() {
         let (datanode, connections) = counting_datanode(block_packets(), Duration::ZERO).await;
         let (url, _) = fake_namenode(one_block_file(datanode)).await;
@@ -2138,8 +2165,7 @@ mod test {
         read_all(&bob.clone(), "/file").await;
         assert_eq!(connections.accepted(), 2);
 
-        // Writing starts lease renewal, which keeps the NameNode protocol alive. Dropping the
-        // client must still close its idle DataNode connections.
+        // Dropping the client must close idle DataNode connections even after starting lease renewal.
         alice.mount_table.fallback.protocol.add_file_lease(1, None);
         drop(alice);
         tokio::time::timeout(Duration::from_secs(5), async {

@@ -17,7 +17,7 @@ use crate::datanode::reader::{DeadNodes, get_block_stream};
 use crate::datanode::writer::BlockWriter;
 use crate::ec::{EcSchema, resolve_ec_policy};
 use crate::encryption::codec::FileCryptoCodec;
-use crate::namenode::protocol::{LeaseTracker, NamenodeProtocol};
+use crate::namenode::protocol::NamenodeProtocol;
 use crate::proto::hdfs;
 use crate::{HdfsError, Result};
 
