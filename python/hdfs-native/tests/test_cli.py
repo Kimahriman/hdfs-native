@@ -243,13 +243,66 @@ def test_get(client: Client, monkeypatch: pytest.MonkeyPatch):
         cli_main(["get", "/testfile", "/testfile2", "notadir"])
 
     with TemporaryDirectory() as tmp_dir:
-        cli_main(["get", "/testfile", "/testfile2", tmp_dir])
+        cli_main(["get", "-t", "2", "/testfile", "/testfile2", tmp_dir])
 
         with open(os.path.join(tmp_dir, "testfile"), "rb") as file:
             assert file.read() == data
 
         with open(os.path.join(tmp_dir, "testfile2"), "rb") as file:
             assert file.read() == data
+
+
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("command", "sources"),
+    [
+        ("get", ["/day1/part", "/day2/part"]),
+        ("copyToLocal", ["/day*/part"]),
+    ],
+)
+def test_get_duplicate_destination(
+    client: Client,
+    tmp_path: Path,
+    command: str,
+    sources: list[str],
+    threads: int,
+    force: bool,
+):
+    for path in ["/other", "/day1/part", "/day2/part"]:
+        with client.create(path) as file:
+            file.write(path.encode())
+
+    args = [command, "-t", str(threads)]
+    target = tmp_path / "part"
+    if force:
+        args.append("--force")
+        target.write_bytes(b"existing")
+
+    with pytest.raises(ValueError) as exc:
+        cli_main([*args, "/other", *sources, str(tmp_path)])
+    message = str(exc.value)
+    assert str(target) in message
+    assert "/day1/part" in message
+    assert "/day2/part" in message
+    assert not (tmp_path / "other").exists()
+    if force:
+        assert target.read_bytes() == b"existing"
+        cli_main([*args, "/day1/part", str(tmp_path)])
+        assert target.read_bytes() == b"/day1/part"
+    else:
+        assert not target.exists()
+
+
+def test_get_duplicate_destination_reports_uri(
+    client: Client, minidfs: str, tmp_path: Path
+):
+    client.create("/part").close()
+    source = f"{minidfs}/part"
+    with pytest.raises(ValueError) as exc:
+        cli_main(["get", "/part", source, str(tmp_path)])
+    assert source in str(exc.value)
+    assert not (tmp_path / "part").exists()
 
 
 def test_getfacl(client: Client):

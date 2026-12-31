@@ -278,7 +278,7 @@ def du(args: Namespace):
 
 
 def get(args: Namespace):
-    paths: list[tuple[Client, str]] = []
+    paths: list[tuple[Client, str, str]] = []
 
     if len(args.src) > 1:
         srcs = args.src[:-1]
@@ -288,9 +288,9 @@ def get(args: Namespace):
         dst = os.getcwd()
 
     for url in srcs:
-        client, pattern, _ = _client_for_path(url)
+        client, pattern, prefix = _client_for_path(url)
         for path in _glob_path(client, pattern):
-            paths.append((client, path))
+            paths.append((client, path, prefix))
 
     dst_is_dir = os.path.isdir(dst)
 
@@ -305,21 +305,30 @@ def get(args: Namespace):
             preserve=args.preserve,
         )
     else:
-        with ThreadPoolExecutor(args.threads) as executor:
-            futures = []
-            for client, path in paths:
-                filename = os.path.basename(path)
-
-                futures.append(
-                    executor.submit(
-                        _download_file,
-                        client,
-                        path,
-                        os.path.join(dst, filename),
-                        force=args.force,
-                        preserve=args.preserve,
-                    )
+        # Validate the entire batch before any worker can write a file.
+        downloads: dict[str, tuple[Client, str, str]] = {}
+        for client, path, prefix in paths:
+            local_dst = os.path.join(dst, os.path.basename(path))
+            if local_dst in downloads:
+                _, previous, previous_prefix = downloads[local_dst]
+                raise ValueError(
+                    f"Sources {previous_prefix}{previous} and {prefix}{path} "
+                    f"both map to local destination {local_dst}"
                 )
+            downloads[local_dst] = (client, path, prefix)
+
+        with ThreadPoolExecutor(args.threads) as executor:
+            futures = [
+                executor.submit(
+                    _download_file,
+                    client,
+                    path,
+                    local_dst,
+                    force=args.force,
+                    preserve=args.preserve,
+                )
+                for local_dst, (client, path, _) in downloads.items()
+            ]
 
             # Iterate to raise any exceptions thrown
             for f in as_completed(futures):
@@ -1035,7 +1044,8 @@ def main(in_args: Sequence[str] | None = None):
         aliases=["copyToLocal"],
         help="Copy files to a local destination",
         description="""Copy files matching a pattern to a local destination.
-            When copying multiple files, the destination must be a directory""",
+            When copying multiple files, the destination must be a directory
+            and each source must have a distinct filename, even with --force.""",
         add_help=False,
     )
     get_parser.add_argument(
