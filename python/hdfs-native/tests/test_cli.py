@@ -237,6 +237,8 @@ def test_get(client: Client, monkeypatch: pytest.MonkeyPatch):
             assert file.read() == data
 
 
+@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("force", [False, True])
 @pytest.mark.parametrize(
     ("command", "sources"),
     [
@@ -245,26 +247,47 @@ def test_get(client: Client, monkeypatch: pytest.MonkeyPatch):
     ],
 )
 def test_get_duplicate_destination(
-    client: Client, tmp_path: Path, command: str, sources: list[str]
+    client: Client,
+    tmp_path: Path,
+    command: str,
+    sources: list[str],
+    threads: int,
+    force: bool,
 ):
-    first, last = b"first\nrow\n", b"second\n"
-    for path, data in [("/day1/part", first), ("/day2/part", last)]:
+    for path in ["/other", "/day1/part", "/day2/part"]:
         with client.create(path) as file:
-            file.write(data)
+            file.write(path.encode())
 
-    args = [*sources, str(tmp_path)]
+    args = [command, "-t", str(threads)]
     target = tmp_path / "part"
-    with pytest.raises(FileExistsError, match="--force"):
-        cli_main([command, "-t", "2", *args])
-    assert target.read_bytes() == first
+    if force:
+        args.append("--force")
+        target.write_bytes(b"existing")
 
-    target.write_bytes(b"existing")
-    with pytest.raises(FileExistsError, match="--force"):
-        cli_main([command, "-t", "2", *args])
-    assert target.read_bytes() == b"existing"
+    with pytest.raises(ValueError) as exc:
+        cli_main([*args, "/other", *sources, str(tmp_path)])
+    message = str(exc.value)
+    assert str(target) in message
+    assert "/day1/part" in message
+    assert "/day2/part" in message
+    assert not (tmp_path / "other").exists()
+    if force:
+        assert target.read_bytes() == b"existing"
+        cli_main([*args, "/day1/part", str(tmp_path)])
+        assert target.read_bytes() == b"/day1/part"
+    else:
+        assert not target.exists()
 
-    cli_main([command, "-t", "2", "-f", *args])
-    assert target.read_bytes() == last
+
+def test_get_duplicate_destination_reports_uri(
+    client: Client, minidfs: str, tmp_path: Path
+):
+    client.create("/part").close()
+    source = f"{minidfs}/part"
+    with pytest.raises(ValueError) as exc:
+        cli_main(["get", "/part", source, str(tmp_path)])
+    assert source in str(exc.value)
+    assert not (tmp_path / "part").exists()
 
 
 def test_getfacl(client: Client):
