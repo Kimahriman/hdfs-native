@@ -188,7 +188,7 @@ pub(crate) async fn stalling_datanode(first: Vec<Vec<u8>>) -> hdfs::DatanodeIdPr
 
 pub(crate) type LocationRequests = Arc<Mutex<Vec<hdfs::GetBlockLocationsRequestProto>>>;
 
-async fn serve_rpc(
+pub(crate) async fn serve_rpc(
     mut socket: TcpStream,
     locations: hdfs::LocatedBlocksProto,
     requests: LocationRequests,
@@ -209,6 +209,17 @@ async fn serve_rpc(
         let response = match method.as_str() {
             "getServerDefaults" => {
                 hdfs::GetServerDefaultsResponseProto::default().encode_length_delimited_to_vec()
+            }
+            "create" => hdfs::CreateResponseProto {
+                fs: Some(hdfs::HdfsFileStatusProto {
+                    file_id: Some(1),
+                    file_type: hdfs::hdfs_file_status_proto::FileType::IsFile as i32,
+                    ..Default::default()
+                }),
+            }
+            .encode_length_delimited_to_vec(),
+            "complete" => {
+                hdfs::CompleteResponseProto { result: true }.encode_length_delimited_to_vec()
             }
             "getBlockLocations" => {
                 let request =

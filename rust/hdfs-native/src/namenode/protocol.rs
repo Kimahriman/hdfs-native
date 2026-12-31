@@ -43,7 +43,7 @@ struct LeasedFile {
 
 #[derive(Debug)]
 pub(crate) struct NamenodeProtocol {
-    proxy: NameServiceProxy,
+    proxy: Arc<NameServiceProxy>,
     client_name: String,
     handle: Handle,
     // Stores files currently opened for writing for lease renewal purposes
@@ -58,7 +58,7 @@ impl NamenodeProtocol {
     pub(crate) fn new(proxy: NameServiceProxy, handle: Handle) -> Self {
         let client_name = format!("hdfs_native_client-{}", Uuid::new_v4().as_hyphenated());
         NamenodeProtocol {
-            proxy,
+            proxy: Arc::new(proxy),
             client_name,
             handle,
             open_files: Arc::new(Mutex::new(HashSet::new())),
@@ -422,17 +422,6 @@ impl NamenodeProtocol {
         self.call("delete", message, true).await
     }
 
-    pub(crate) async fn renew_lease(
-        &self,
-        namespaces: Vec<String>,
-    ) -> Result<hdfs::RenewLeaseResponseProto> {
-        let message = hdfs::RenewLeaseRequestProto {
-            client_name: self.client_name.clone(),
-            namespaces,
-        };
-        self.call("renewLease", message, true).await
-    }
-
     pub(crate) async fn recover_lease(&self, src: &str) -> Result<hdfs::RecoverLeaseResponseProto> {
         let message = hdfs::RecoverLeaseRequestProto {
             src: src.to_string(),
@@ -616,16 +605,8 @@ impl Drop for NamenodeProtocol {
     }
 }
 
-// This is a little awkward but this needs to be implemented for Arc<NamenodeProtocol>
-// so we can spawn the renewal thread lazily. Maybe there's a better way to handle this
-pub(crate) trait LeaseTracker {
-    fn add_file_lease(&self, file_id: u64, namespace: Option<String>);
-
-    fn remove_file_lease(&self, file_id: u64, namespace: Option<String>);
-}
-
-impl LeaseTracker for Arc<NamenodeProtocol> {
-    fn add_file_lease(&self, file_id: u64, namespace: Option<String>) {
+impl NamenodeProtocol {
+    pub(crate) fn add_file_lease(&self, file_id: u64, namespace: Option<String>) {
         self.open_files
             .lock()
             .unwrap()
@@ -633,11 +614,11 @@ impl LeaseTracker for Arc<NamenodeProtocol> {
 
         let mut lease_renewer = self.lease_renewer.lock().unwrap();
         if lease_renewer.is_none() {
-            *lease_renewer = Some(start_lease_renewal(Arc::clone(self)));
+            *lease_renewer = Some(start_lease_renewal(self));
         }
     }
 
-    fn remove_file_lease(&self, file_id: u64, namespace: Option<String>) {
+    pub(crate) fn remove_file_lease(&self, file_id: u64, namespace: Option<String>) {
         self.open_files
             .lock()
             .unwrap()
@@ -645,14 +626,19 @@ impl LeaseTracker for Arc<NamenodeProtocol> {
     }
 }
 
-fn start_lease_renewal(protocol: Arc<NamenodeProtocol>) -> JoinHandle<()> {
-    protocol.handle.clone().spawn(async move {
+fn start_lease_renewal(protocol: &NamenodeProtocol) -> JoinHandle<()> {
+    // The protocol aborts this task on drop. Holding the protocol itself here
+    // would keep it alive even after the last client and writer are gone.
+    let open_files = Arc::clone(&protocol.open_files);
+    let proxy = Arc::clone(&protocol.proxy);
+    let client_name = protocol.client_name.clone();
+    protocol.handle.spawn(async move {
         // Track renewal times for each protocol
         let mut last_renewal: Option<SystemTime> = None;
 
         loop {
             let (writing, namespaces) = {
-                let files = protocol.open_files.lock().unwrap();
+                let files = open_files.lock().unwrap();
                 let namespaces: HashSet<String> = files
                     .iter()
                     .flat_map(|f| f.namespace.as_ref())
@@ -669,7 +655,9 @@ fn start_lease_renewal(protocol: Arc<NamenodeProtocol>) -> JoinHandle<()> {
                     last.elapsed()
                         .is_ok_and(|elapsed| elapsed.as_secs() > LEASE_RENEWAL_INTERVAL_SECS)
                 }) {
-                    if let Err(err) = protocol.renew_lease(namespaces.into_iter().collect()).await {
+                    if let Err(err) =
+                        renew_lease(&proxy, &client_name, namespaces.into_iter().collect()).await
+                    {
                         warn!("Failed to renew lease: {:?}", err);
                     }
                     last_renewal = Some(SystemTime::now());
@@ -682,4 +670,26 @@ fn start_lease_renewal(protocol: Arc<NamenodeProtocol>) -> JoinHandle<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
+}
+
+async fn renew_lease(
+    proxy: &NameServiceProxy,
+    client_name: &str,
+    namespaces: Vec<String>,
+) -> Result<hdfs::RenewLeaseResponseProto> {
+    let message = hdfs::RenewLeaseRequestProto {
+        client_name: client_name.to_owned(),
+        namespaces,
+    };
+    debug!("renewLease request: {message:?}");
+    let response = proxy
+        .call(
+            "renewLease",
+            &message.encode_length_delimited_to_vec(),
+            true,
+        )
+        .await?;
+    let decoded = hdfs::RenewLeaseResponseProto::decode_length_delimited(response)?;
+    debug!("renewLease response: {decoded:?}");
+    Ok(decoded)
 }

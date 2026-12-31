@@ -1,13 +1,73 @@
+import array
+import ctypes
+import os
 import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import cast
+from unittest.mock import call, patch
 
 import fsspec
 import pytest
 
 from hdfs_native.error import RPCError
-from hdfs_native.fsspec import BaseFileSystem
+from hdfs_native.fsspec import BaseFileSystem, HdfsFileSystem, ViewfsFileSystem
+
+
+@pytest.fixture(params=[HdfsFileSystem, ViewfsFileSystem])
+def mock_fs(request):
+    with patch("hdfs_native.fsspec.Client"):
+        yield request.param(host="ns", skip_instance_cache=True)
+
+
+@pytest.mark.parametrize("keys", [["a"], ["b", "a"]])
+def test_mapper_delitems(mock_fs, keys):
+    mock_fs.get_mapper("/store").delitems(keys)
+    assert mock_fs.client.delete.call_args_list == [
+        call(f"/store/{key}", False) for key in keys
+    ]
+
+
+def test_rm_paths(mock_fs):
+    mock_fs.rm([f"{mock_fs.protocol}://ns/b;v?#", "/a"], recursive=True)
+    assert mock_fs.client.delete.call_args_list == [
+        call("/b;v?#", True),
+        call("/a", True),
+    ]
+
+
+def test_rm_paths_stops_on_error(mock_fs):
+    mock_fs.client.delete.side_effect = [True, PermissionError("/b")]
+    with pytest.raises(PermissionError, match="/b"):
+        mock_fs.rm(["/a", "/b", "/c"])
+    assert mock_fs.client.delete.call_args_list == [
+        call("/a", False),
+        call("/b", False),
+    ]
+
+
+def test_rm_paths_rejects_maxdepth_before_deleting(mock_fs):
+    with pytest.raises(NotImplementedError, match="maxdepth"):
+        mock_fs.rm(["/a", "/b"], recursive=True, maxdepth=0)
+    mock_fs.client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["single", "list"])
+@pytest.mark.parametrize("qualified", [False, True], ids=["bare", "uri"])
+def test_rm_paths_rejects_implicit_root_before_deleting(mock_fs, as_list, qualified):
+    path = f"{mock_fs.protocol}://ns" if qualified else ""
+    with pytest.raises(ValueError):
+        mock_fs.rm(["/a", path] if as_list else path, recursive=True)
+    mock_fs.client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["single", "list"])
+@pytest.mark.parametrize("name", ["/", "/dir/file"])
+@pytest.mark.parametrize("qualified", [False, True], ids=["bare", "uri"])
+def test_rm_paths_with_explicit_path(mock_fs, as_list, name, qualified):
+    path = f"{mock_fs.protocol}://ns{name}" if qualified else name
+    mock_fs.rm([path] if as_list else path, recursive=True)
+    mock_fs.client.delete.assert_called_once_with(name, True)
 
 
 def test_config(minidfs: str):
@@ -79,6 +139,52 @@ class TestFsspecBase(ABC):
         fs.rm("/test")
         fs.rm("/test3")
 
+    @pytest.mark.parametrize("block_size", [None, 4])
+    def test_read_and_seek(self, fs: BaseFileSystem, block_size: int | None):
+        fs.write_bytes("/buffered", b"abcdef")
+        try:
+            with fs.open("/buffered", "rb", block_size=block_size) as file:
+                assert file.read(2) == b"ab"
+                assert file.tell() == 2
+                # Seek relative to the caller's position, even after read-ahead.
+                assert file.seek(-1, os.SEEK_CUR) == 1
+                assert file.read(2) == b"bc"
+                assert file.seek(-2, os.SEEK_END) == 4
+                assert file.tell() == 4
+
+                buf = bytearray(b"-----")
+                assert file.readinto(bytearray()) == 0
+                assert file.readinto(memoryview(buf)[1:4]) == 2
+                assert buf == b"-ef--"
+                assert file.readinto(buf) == 0
+                assert file.read(1) == b""
+                assert file.seek(1) == 1
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(b"x"))
+                assert file.readinto(buf) == 5
+                assert buf == b"bcdef"
+        finally:
+            fs.rm("/buffered")
+
+    @pytest.mark.parametrize("block_size", [None, 4])
+    def test_readinto_buffers(self, fs: BaseFileSystem, block_size: int | None):
+        buf = array.array("I", [0, 0])
+        data = bytes(range(len(buf) * buf.itemsize))
+        fs.write_bytes("/readinto", data)
+        try:
+            with fs.open("/readinto", "rb", block_size=block_size) as file:
+                empty = ((ctypes.c_ubyte * 5) * 0)()
+                assert file.readinto(empty) == 0
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(b""))
+                with pytest.raises(TypeError):
+                    file.readinto(memoryview(bytearray(4))[::2])
+                assert file.tell() == 0
+                assert file.readinto(buf) == len(data)
+                assert buf.tobytes() == data
+        finally:
+            fs.rm("/readinto")
+
     def test_mv_replaces_destination(self, fs: BaseFileSystem):
         try:
             fs.write_bytes("/mv_src", b"new")
@@ -129,6 +235,26 @@ class TestFsspecBase(ABC):
             for path in ("/cp_src", "/cp_dst", "/cp_dir"):
                 if fs.exists(path):
                     fs.rm(path, recursive=True)
+
+    @pytest.mark.parametrize("on_error", [None, "raise"])
+    def test_cp_recursive(self, fs: BaseFileSystem, on_error):
+        try:
+            fs.mkdir("/tree/src/empty")
+            fs.write_bytes("/tree/src/nested/part", b"data")
+
+            fs.copy("/tree/src", "/tree/dst", recursive=True, on_error=on_error)
+            assert fs.isdir("/tree/dst/empty")
+            assert fs.read_bytes("/tree/dst/nested/part") == b"data"
+
+            fs.copy("/tree/src/empty", "/tree/out", recursive=True, on_error=on_error)
+            assert fs.isdir("/tree/out")
+        finally:
+            fs.rm("/tree", recursive=True)
+
+    def test_cp_missing(self, fs: BaseFileSystem):
+        with pytest.raises(FileNotFoundError):
+            fs.cp_file("/missing", "/cp_dst")
+        assert not fs.exists("/cp_dst")
 
     def test_listing(self, fs: BaseFileSystem):
         fs.mkdir("/testdir")

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use hadoop_native::security::user::Token;
 use hadoop_native::security::{ClientAuth, KerberosCredentials};
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use crate::config::Configuration;
 use crate::ids::{ApplicationAttemptId, ApplicationId, ContainerId};
@@ -259,8 +259,12 @@ impl YarnClientBuilder {
 
     client_options_methods!();
 
-    /// Use a dedicated Tokio runtime for spawned tasks and I/O operations.
-    /// Accepts an owned [Runtime] or a [Handle] to an externally owned runtime.
+    /// Use a dedicated Tokio runtime for spawned tasks and I/O. Enable its I/O and time drivers.
+    ///
+    /// Pass an owned multi-thread [Runtime] or a [Handle] to a runtime you own. The builder
+    /// rejects owned current-thread runtimes. For a current-thread handle, keep driving its
+    /// runtime with [`Runtime::block_on`] while an RPC is pending, even if you await the RPC
+    /// on another runtime.
     pub fn with_io_runtime(mut self, runtime: impl Into<IORuntime>) -> Self {
         self.options.runtime = runtime.into().into();
         self
@@ -269,6 +273,16 @@ impl YarnClientBuilder {
     /// Create a [YarnClient] from within a Tokio runtime. Configuration loading and hostname
     /// resolution run on the blocking pool.
     pub async fn build(self) -> Result<YarnClient> {
+        if matches!(self.options.runtime, RuntimeHolder::Owned(_))
+            && self.options.runtime.get_handle().runtime_flavor() == RuntimeFlavor::CurrentThread
+        {
+            return Err(YarnError::InvalidArgument(
+                "Cannot drive an owned current-thread Tokio runtime. \
+                 Pass a Handle or a multi-thread runtime instead."
+                    .to_string(),
+            ));
+        }
+
         let context = self.options.build_context().await?;
         // Building resolves the ResourceManagers' host names, which can block
         tokio::task::spawn_blocking(move || YarnClient::build(context))
@@ -736,6 +750,41 @@ mod test {
 
     fn client_builder(conf_dir: &tempfile::TempDir) -> YarnClientBuilder {
         YarnClientBuilder::new().with_config_dir(conf_dir.path().to_string_lossy())
+    }
+
+    fn current_thread_runtime() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn reject_owned_current_thread_runtime() {
+        let conf_dir = tempfile::tempdir().unwrap();
+        let runtime = current_thread_runtime();
+        let task = runtime.spawn(std::future::pending::<()>());
+        let builder = client_builder(&conf_dir).with_io_runtime(runtime);
+        let error = Runtime::new()
+            .unwrap()
+            .block_on(builder.build())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            YarnError::InvalidArgument(message) if message.contains("current-thread")
+        ));
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn borrowed_current_thread_runtime() {
+        let conf_dir = tempfile::tempdir().unwrap();
+        let runtime = current_thread_runtime();
+        let builder = client_builder(&conf_dir).with_io_runtime(runtime.handle().clone());
+        let client = Runtime::new().unwrap().block_on(builder.build()).unwrap();
+        assert_eq!(client.rt_holder.get_handle().id(), runtime.handle().id());
+        drop(client);
+        assert_eq!(runtime.block_on(runtime.spawn(async { 42 })).unwrap(), 42);
     }
 
     #[test]
