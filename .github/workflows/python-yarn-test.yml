@@ -13,12 +13,8 @@ permissions:
 
 jobs:
   check-bindings:
-    name: YARN Python bindings (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: YARN Python bindings (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -31,7 +27,6 @@ jobs:
           python-version: "3.11"
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt -p yarn-native-python -- --check
 
       - name: Run Clippy

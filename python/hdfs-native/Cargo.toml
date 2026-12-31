@@ -27,10 +27,7 @@ name = "hdfs_native._internal"
 bytes = { workspace = true } 
 env_logger = { workspace = true }
 futures = { workspace = true }
-# Enable KMS with the pure-Rust TLS backend so published wheels support reading
-# and writing files in HDFS encryption zones out of the box, without requiring a
-# system TLS library at build time.
-hdfs-native = { path = "../../rust/hdfs-native", features = ["kms-rustls-tls"] }
+hdfs-native = { path = "../../rust/hdfs-native" }
 log = { workspace = true }
 pyo3 = {
     version = "0.30",
@@ -46,3 +43,11 @@ pyo3 = {
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[features]
+# Published wheels continue to use rustls's default crypto provider. The
+# provider-free mode lets cross-target CI check the bindings without compiling
+# a native TLS crypto library for macOS or Windows on Linux.
+default = ["kms-rustls-tls"]
+kms-rustls-tls = ["hdfs-native/kms-rustls-tls"]
+kms-rustls-no-provider = ["hdfs-native/kms-rustls-no-provider"]
