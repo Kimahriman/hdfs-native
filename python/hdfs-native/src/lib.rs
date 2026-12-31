@@ -130,12 +130,12 @@ struct PyContentSummary {
     file_count: u64,
     /// Number of directories.
     directory_count: u64,
-    /// Namespace quota, or `-1` when unset.
-    quota: u64,
+    /// Namespace quota, or `None` when unset.
+    quota: Option<u64>,
     /// Total space consumed in bytes.
     space_consumed: u64,
-    /// Space quota in bytes, or `-1` when unset.
-    space_quota: u64,
+    /// Space quota in bytes, or `None` when unset.
+    space_quota: Option<u64>,
 }
 
 impl From<ContentSummary> for PyContentSummary {
@@ -155,14 +155,17 @@ impl From<ContentSummary> for PyContentSummary {
 impl PyContentSummary {
     /// Return a dataclass-esque format for the repr
     fn __repr__(&self) -> String {
+        let format_quota = |quota: Option<u64>| {
+            quota.map_or_else(|| "None".to_string(), |value| value.to_string())
+        };
         format!(
             "ContentSummary(length={}, file_count={}, directory_count={}, quota={}, space_consumed={}, space_quota={})",
             self.length,
             self.file_count,
             self.directory_count,
-            self.quota,
+            format_quota(self.quota),
             self.space_consumed,
-            self.space_quota,
+            format_quota(self.space_quota),
         )
     }
 }
@@ -1029,4 +1032,20 @@ fn _internal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NoSASLMechanism", m.py().get_type::<NoSASLMechanism>())?;
     m.add("XmlParseError", m.py().get_type::<XmlParseError>())?;
     Ok(())
+}
+
+#[test]
+fn content_summary_repr_uses_python_quotas() {
+    let summary = PyContentSummary::from(ContentSummary {
+        length: 37,
+        file_count: 2,
+        directory_count: 1,
+        quota: Some(0),
+        space_consumed: 111,
+        space_quota: None,
+    });
+    assert_eq!(
+        summary.__repr__(),
+        "ContentSummary(length=37, file_count=2, directory_count=1, quota=0, space_consumed=111, space_quota=None)"
+    );
 }

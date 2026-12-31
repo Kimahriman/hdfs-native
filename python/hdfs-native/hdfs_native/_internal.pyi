@@ -95,17 +95,17 @@ class ContentSummary:
         length: Total file length in bytes.
         file_count: Number of files.
         directory_count: Number of directories.
-        quota: Namespace quota, or ``-1`` when unset.
+        quota: Namespace quota, or ``None`` when unset.
         space_consumed: Total space consumed in bytes.
-        space_quota: Space quota in bytes, or ``-1`` when unset.
+        space_quota: Space quota in bytes, or ``None`` when unset.
     """
 
     length: int
     file_count: int
     directory_count: int
-    quota: int
+    quota: int | None
     space_consumed: int
-    space_quota: int
+    space_quota: int | None
 
 AclEntryType: TypeAlias = Literal["user", "group", "mask", "other"]
 AclEntryScope: TypeAlias = Literal["access", "default"]
