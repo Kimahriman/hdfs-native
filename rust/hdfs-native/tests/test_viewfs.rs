@@ -30,7 +30,18 @@ mod test {
         // /mount1 resolves to hdfs://ns0/nested
         // fallback resolves to hdfs://ns1/nested
         let _dfs = MiniDfs::with_features(&features);
-        let viewfs = Client::default();
+        let config = [
+            (
+                "fs.viewfs.mounttable.minidfs-viewfs.link./virtual/sub/mount",
+                "hdfs://ns0/nested",
+            ),
+            (
+                "fs.viewfs.mounttable.minidfs-viewfs.link./virtual/sub/file",
+                "hdfs://ns1/nested/root/file2",
+            ),
+            ("fs.viewfs.mounttable.minidfs-viewfs.homedir", "/"),
+        ];
+        let viewfs = ClientBuilder::new().with_config(config).build().unwrap();
         let hdfs1 = ClientBuilder::new().with_url("hdfs://ns0").build().unwrap();
         let hdfs2 = ClientBuilder::new().with_url("hdfs://ns1").build().unwrap();
 
@@ -39,6 +50,26 @@ mod test {
 
         test_file_info(&viewfs, &hdfs1, &hdfs2).await.unwrap();
         test_listing(&viewfs).await.unwrap();
+        touch(&hdfs2, "/nested/mount1").await;
+        touch(&hdfs2, "/nested/virtual").await;
+        test_listing(&viewfs).await.unwrap();
+        let relative_viewfs = ClientBuilder::new()
+            .with_config(config)
+            .with_user("virtual")
+            .build()
+            .unwrap();
+        assert_listing(
+            &relative_viewfs,
+            "sub/",
+            true,
+            &[
+                ("sub/file", false),
+                ("sub/mount", true),
+                ("sub/mount/file1", false),
+            ],
+        )
+        .await
+        .unwrap();
         test_rename(&viewfs, &hdfs1, &hdfs2).await.unwrap();
     }
 
@@ -64,17 +95,51 @@ mod test {
     }
 
     async fn test_listing(viewfs: &Client) -> Result<()> {
-        let mut statuses = viewfs.list_status("/", true).await?;
-        assert_eq!(statuses.len(), 2);
-        statuses.sort_by_key(|x| x.path.clone());
+        assert_listing(
+            viewfs,
+            "/",
+            false,
+            &[("/mount1", true), ("/root", true), ("/virtual", true)],
+        )
+        .await?;
+        assert_listing(
+            viewfs,
+            "/",
+            true,
+            &[
+                ("/mount1", true),
+                ("/mount1/file1", false),
+                ("/root", true),
+                ("/root/file2", false),
+                ("/virtual", true),
+                ("/virtual/sub", true),
+                ("/virtual/sub/file", false),
+                ("/virtual/sub/mount", true),
+                ("/virtual/sub/mount/file1", false),
+            ],
+        )
+        .await?;
+        assert_listing(viewfs, "/mount1", true, &[("/mount1/file1", false)]).await?;
+        assert!(matches!(
+            viewfs.list_status("/missing", false).await,
+            Err(hdfs_native::HdfsError::FileNotFound(_))
+        ));
+        Ok(())
+    }
 
-        // TODO: Should /mount1 show up here if it doesn't exist in the fallback system?
-        assert_eq!(statuses[0].path, "/root");
-        assert_eq!(statuses[1].path, "/root/file2");
-
-        let statuses = viewfs.list_status("/mount1", true).await?;
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].path, "/mount1/file1");
+    async fn assert_listing(
+        viewfs: &Client,
+        path: &str,
+        recursive: bool,
+        expected: &[(&str, bool)],
+    ) -> Result<()> {
+        let statuses = viewfs.list_status(path, recursive).await?;
+        let mut entries: Vec<_> = statuses
+            .iter()
+            .map(|status| (status.path.as_str(), status.isdir))
+            .collect();
+        entries.sort_unstable();
+        assert_eq!(entries, expected);
         Ok(())
     }
 
