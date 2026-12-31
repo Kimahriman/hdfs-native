@@ -139,6 +139,34 @@ class TestFsspecBase(ABC):
         fs.rm("/test")
         fs.rm("/test3")
 
+    @pytest.mark.parametrize("short", [b"x", b""])
+    def test_cat_ranges_past_eof(self, fs: BaseFileSystem, short: bytes):
+        paths = ["/long", "/short", "/last"]
+        try:
+            for path, data in zip(paths, [b"abcdef", short, b"uvwxyz"]):
+                fs.write_bytes(path, data)
+
+            assert fs.cat_ranges(paths, 2, 4) == [b"cd", b"", b"wx"]
+            assert fs.cat_ranges(paths, [4, 2, 1], [10, 4, 3]) == [b"ef", b"", b"vw"]
+            assert fs.cat_file("/short", start=len(short)) == b""
+            assert fs.cat_file("/short", start=2) == b""
+            assert fs.cat_file("/short", start=2, block_size=16) == b""
+            assert fs.cat_file("/short", start=2, compression="infer") == b""
+            assert fs.cat_file("/long", start=2, end=-1) == b"cde"
+            assert fs.cat_file("/long", start=2, end=-1, block_size=16) == b"cde"
+
+            mixed = ["/long", "/short", "/missing", "/last"]
+            results = fs.cat_ranges(mixed, 2, 4, on_error="return")
+            assert results[:2] == [b"cd", b""]
+            assert isinstance(results[2], FileNotFoundError)
+            assert results[3] == b"wx"
+            with pytest.raises(FileNotFoundError):
+                fs.cat_ranges(mixed, 2, 4, on_error="raise")
+        finally:
+            for path in paths:
+                if fs.exists(path):
+                    fs.rm(path)
+
     @pytest.mark.parametrize("block_size", [None, 4])
     def test_read_and_seek(self, fs: BaseFileSystem, block_size: int | None):
         fs.write_bytes("/buffered", b"abcdef")
