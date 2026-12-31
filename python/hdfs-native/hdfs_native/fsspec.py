@@ -251,7 +251,8 @@ class BaseFileSystem(AbstractFileSystem):
             if end is None:
                 return f.read()
             if end < 0:
-                end = f.size + end
+                size = reader.size if isinstance(reader, FileReader) else f.size
+                end = size + end
             return f.read(end - f.tell())
 
     def cp_file(self, path1, path2, **kwargs):

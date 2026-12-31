@@ -153,6 +153,7 @@ class TestFsspecBase(ABC):
             assert fs.cat_file("/short", start=2, block_size=16) == b""
             assert fs.cat_file("/short", start=2, compression="infer") == b""
             assert fs.cat_file("/long", start=2, end=-1) == b"cde"
+            assert fs.cat_file("/long", start=2, end=-1, block_size=16) == b"cde"
 
             mixed = ["/long", "/short", "/missing", "/last"]
             results = fs.cat_ranges(mixed, 2, 4, on_error="return")
