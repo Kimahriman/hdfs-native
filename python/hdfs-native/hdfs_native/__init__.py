@@ -73,12 +73,18 @@ class FileReader(io.RawIOBase):
         """
         return len(self)
 
-    def seek(self, offset: int, whence=os.SEEK_SET):
+    def seek(self, offset: int, whence=os.SEEK_SET) -> int:
         """Move the read position.
 
         Args:
             offset: Byte offset relative to ``whence``.
             whence: Reference point: ``os.SEEK_SET``, ``os.SEEK_CUR``, or ``os.SEEK_END``.
+
+        Returns:
+            The new absolute byte offset.
+
+        Raises:
+            ValueError: If ``whence`` is unsupported.
         """
         if whence == os.SEEK_SET:
             self.inner.seek(offset)
@@ -88,6 +94,7 @@ class FileReader(io.RawIOBase):
             self.inner.seek(self.inner.file_length() + offset)
         else:
             raise ValueError(f"Unsupported whence {whence}")
+        return self.tell()
 
     def seekable(self):
         """Return whether the reader supports seeking.
@@ -123,6 +130,30 @@ class FileReader(io.RawIOBase):
             The bytes read.
         """
         return self.inner.read(size)
+
+    def readinto(self, buf: Buffer) -> int:
+        """Read bytes into a writable buffer.
+
+        Args:
+            buf: A writable, C-contiguous buffer.
+
+        Returns:
+            The number of bytes read, or zero at EOF or for an empty buffer.
+
+        Raises:
+            TypeError: If the buffer is read-only or not C-contiguous.
+        """
+        with memoryview(buf) as view:
+            if view.readonly:
+                raise TypeError("readinto() requires a writable buffer")
+            if not view.c_contiguous:
+                raise TypeError("readinto() requires a C-contiguous buffer")
+            if view.nbytes == 0:
+                return 0
+            with view.cast("B") as dest:
+                data = self.read(len(dest))
+                dest[: len(data)] = data
+                return len(data)
 
     def readall(self) -> bytes:
         """Read all remaining bytes from the current position.

@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use url::Url;
 
 use crate::acl::{AclEntry, AclStatus, FsAction};
@@ -337,8 +337,12 @@ impl ClientBuilder {
         self
     }
 
-    /// Use a dedicated tokio runtime for spawned tasks and IO operations. Can either take ownership of a whole [Runtime]
-    /// or take a [Handle] to an externally owned runtime. The runtime needs the IO and time drivers enabled.
+    /// Use a dedicated Tokio runtime for spawned tasks and I/O. Enable its I/O and time drivers.
+    ///
+    /// Pass an owned multi-thread [Runtime] or a [Handle] to a runtime you own. The builder
+    /// rejects owned current-thread runtimes. For a current-thread handle, keep driving its
+    /// runtime with [`Runtime::block_on`] while an RPC is pending, even if you await the RPC
+    /// on another runtime.
     pub fn with_io_runtime(mut self, runtime: impl Into<IORuntime>) -> Self {
         self.runtime = Some(runtime.into());
         self
@@ -372,9 +376,10 @@ impl ClientBuilder {
     ///
     /// Use [`Self::build_async`] from async code when Hadoop XML config files may be loaded from
     /// disk.
-    pub fn build(mut self) -> Result<Client> {
-        let config = Configuration::new(self.config_dir.take(), self.config.take())?;
-        self.build_with_config(config)
+    pub fn build(self) -> Result<Client> {
+        let mut builder = self.validate_io_runtime()?;
+        let config = Configuration::new(builder.config_dir.take(), builder.config.take())?;
+        builder.build_with_config(config)
     }
 
     /// Asynchronously create a [Client] instance, loading XML config files without blocking a
@@ -382,9 +387,28 @@ impl ClientBuilder {
     ///
     /// Use this method when building from async code and Hadoop XML configs may be loaded from
     /// disk.
-    pub async fn build_async(mut self) -> Result<Client> {
-        let config = Configuration::new_async(self.config_dir.take(), self.config.take()).await?;
-        self.build_with_config(config)
+    pub async fn build_async(self) -> Result<Client> {
+        let mut builder = self.validate_io_runtime()?;
+        let config =
+            Configuration::new_async(builder.config_dir.take(), builder.config.take()).await?;
+        builder.build_with_config(config)
+    }
+
+    fn validate_io_runtime(self) -> Result<Self> {
+        match self.runtime {
+            Some(IORuntime::Runtime(rt))
+                if rt.handle().runtime_flavor() == RuntimeFlavor::CurrentThread =>
+            {
+                // Dropping a runtime can block or panic inside another runtime.
+                rt.shutdown_background();
+                Err(HdfsError::InvalidArgument(
+                    "Cannot drive an owned current-thread Tokio runtime. \
+                     Pass a Handle or a multi-thread runtime instead."
+                        .to_string(),
+                ))
+            }
+            _ => Ok(self),
+        }
     }
 
     fn build_with_config(self, config: Configuration) -> Result<Client> {
@@ -1368,8 +1392,8 @@ impl Client {
         Ok(())
     }
 
-    /// Get all file statuses matching the glob `pattern`. Supports Hadoop-style globbing
-    /// which only applies to individual components of a path.
+    /// Get all file statuses matching the glob `pattern`, sorted by full path.
+    /// Hadoop-style globbing only applies to individual components of a path.
     pub async fn glob_status(&self, pattern: &str) -> Result<Vec<FileStatus>> {
         // Expand any brace groups first
         let flattened = expand_glob(pattern.to_string())?;
@@ -1499,6 +1523,7 @@ impl Client {
             }
         }
 
+        results.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(results)
     }
 }
@@ -1718,11 +1743,8 @@ mod test {
     use crate::{
         client::ClientBuilder,
         config::Configuration,
-        datanode::fake_datanode::{block_packets, counting_datanode, fake_namenode},
-        namenode::{
-            protocol::{LeaseTracker, NamenodeProtocol},
-            proxy::NameServiceProxy,
-        },
+        datanode::fake_datanode::{block_packets, counting_datanode, fake_namenode, serve_rpc},
+        namenode::{protocol::NamenodeProtocol, proxy::NameServiceProxy},
         proto::hdfs,
     };
 
@@ -2036,6 +2058,53 @@ mod test {
         );
     }
 
+    fn current_thread_runtime() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_reject_owned_current_thread_runtime() {
+        let error = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(current_thread_runtime())
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            super::HdfsError::InvalidArgument(message) if message.contains("current-thread")
+        ));
+    }
+
+    #[test]
+    fn test_reject_owned_current_thread_runtime_async() {
+        let runtime = current_thread_runtime();
+        let task = runtime.spawn(std::future::pending::<()>());
+        let builder = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(runtime);
+        let error = RT.block_on(builder.build_async()).unwrap_err();
+        assert!(matches!(
+            error,
+            super::HdfsError::InvalidArgument(message) if message.contains("current-thread")
+        ));
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn test_borrowed_current_thread_runtime() {
+        let runtime = current_thread_runtime();
+        let builder = ClientBuilder::new()
+            .with_url("hdfs://127.0.0.1:9000")
+            .with_io_runtime(runtime.handle().clone());
+        let client = RT.block_on(builder.build_async()).unwrap();
+        assert_eq!(client.rt_holder.get_handle().id(), runtime.handle().id());
+        drop(client);
+        assert_eq!(runtime.block_on(runtime.spawn(async { 42 })).unwrap(), 42);
+    }
+
     #[test]
     fn test_with_user_sets_relative_path_home_dir() {
         let client = ClientBuilder::new()
@@ -2115,6 +2184,36 @@ mod test {
     }
 
     #[tokio::test]
+    async fn lease_renewal_stops_after_last_writer_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("hdfs://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            serve_rpc(socket, Default::default(), Default::default()).await;
+        });
+        let client = ClientBuilder::new()
+            .with_url(&url)
+            .with_config_dir(MISSING_CONF_DIR)
+            .build()
+            .unwrap();
+        let protocol = Arc::downgrade(&client.mount_table.fallback.protocol);
+        let mut writer = client
+            .create("/file", super::WriteOptions::default())
+            .await
+            .unwrap();
+        drop(client);
+
+        // The writer still needs the protocol, even after the client is gone.
+        writer.close().await.unwrap();
+        drop(writer);
+        assert!(protocol.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("lease renewal kept the NameNode connection open")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn clients_do_not_share_datanode_connections() {
         let (datanode, connections) = counting_datanode(block_packets(), Duration::ZERO).await;
         let (url, _) = fake_namenode(one_block_file(datanode)).await;
@@ -2138,8 +2237,7 @@ mod test {
         read_all(&bob.clone(), "/file").await;
         assert_eq!(connections.accepted(), 2);
 
-        // Writing starts lease renewal, which keeps the NameNode protocol alive. Dropping the
-        // client must still close its idle DataNode connections.
+        // Dropping the client must close idle DataNode connections even after starting lease renewal.
         alice.mount_table.fallback.protocol.add_file_lease(1, None);
         drop(alice);
         tokio::time::timeout(Duration::from_secs(5), async {

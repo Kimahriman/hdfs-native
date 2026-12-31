@@ -62,6 +62,21 @@ def test_cat(client: Client):
         cli_main(["cat", "/nonexistent"])
 
 
+def test_cat_glob_order(client: Client):
+    for name, data in [("a", b"A"), ("a-b", b"B"), ("c", b"C")]:
+        with client.create(f"/dataset/{name}/part") as file:
+            file.write(data)
+
+    # The '-' in a-b/part sorts before the '/' in a/part.
+    output = capture_stdout(lambda: cli_main(["cat", "/dataset/*/part"]), False)
+    assert output == b"BAC"
+
+    output = capture_stdout(
+        lambda: cli_main(["cat", "/dataset/c/part", "/dataset/a/part"]), False
+    )
+    assert output == b"CA"
+
+
 def test_chmod(client: Client):
     with pytest.raises(FileNotFoundError):
         cli_main(["chmod", "755", "/testfile"])
@@ -445,6 +460,7 @@ def test_ls(client: Client):
         assert groups[0][1] == expected
 
     check_output(["ls", "/"], [directory, file1, file2])
+    check_output(["ls", "-r", "/"], [file2, file1, directory])
     check_output(["ls", "-t", "/"], [directory, file2, file1])
     check_output(["ls", "-r", "-t", "/"], [file1, file2, directory])
     check_output(["ls", "-S", "/"], [file2, file1, directory])
@@ -456,6 +472,21 @@ def test_ls(client: Client):
 
     output = capture_stdout(lambda: cli_main(["ls", "-C", "/"])).strip().split("\n")
     assert output == [directory.path, file1.path, file2.path]
+
+
+def test_ls_reverse_paths(client: Client, minidfs: str):
+    client.mkdirs("/dir")
+    client.create("/dir/a").close()
+    client.create("/dir/b").close()
+
+    def paths(*args: str) -> list[str]:
+        return capture_stdout(
+            lambda: cli_main(["ls", "-C", "--reverse", *args])
+        ).splitlines()
+
+    assert paths(f"{minidfs}/dir") == [f"{minidfs}/dir/b", f"{minidfs}/dir/a"]
+    assert paths("-R", "/dir") == ["/dir/b", "/dir/a"]
+    assert paths("/d*") == ["/dir/b", "/dir/a"]
 
 
 def test_mkdir(client: Client):
