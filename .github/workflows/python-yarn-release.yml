@@ -39,23 +39,19 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64
-            container: quay.io/pypa/manylinux2014_x86_64
-            artifact: linux-x86_64
-          - runner: ubuntu-24.04-arm
-            target: aarch64
-            container: quay.io/pypa/manylinux2014_aarch64
-            artifact: linux-aarch64
-          - runner: macos-latest
-            target: x86_64
-            artifact: macos-x86_64
-          - runner: macos-latest
-            target: aarch64
-            artifact: macos-aarch64
-          - runner: windows-latest
-            artifact: windows
+        include: >-
+          ${{ fromJSON(github.ref_type == 'tag' &&
+          '[
+            {"runner":"ubuntu-24.04","target":"x86_64","container":"quay.io/pypa/manylinux2014_x86_64","artifact":"linux-x86_64"},
+            {"runner":"ubuntu-24.04-arm","target":"aarch64","container":"quay.io/pypa/manylinux2014_aarch64","artifact":"linux-aarch64"},
+            {"runner":"macos-latest","target":"x86_64","artifact":"macos-x86_64"},
+            {"runner":"macos-latest","target":"aarch64","artifact":"macos-aarch64"},
+            {"runner":"windows-latest","artifact":"windows"}
+          ]' ||
+          '[
+            {"runner":"ubuntu-24.04","target":"x86_64","container":"quay.io/pypa/manylinux2014_x86_64","artifact":"linux-x86_64"},
+            {"runner":"ubuntu-24.04-arm","target":"aarch64","container":"quay.io/pypa/manylinux2014_aarch64","artifact":"linux-aarch64"}
+          ]') }}
 
     steps:
       - uses: actions/checkout@v7

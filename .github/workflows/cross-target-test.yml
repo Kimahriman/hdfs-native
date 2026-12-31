@@ -1,0 +1,61 @@
+name: cross-target-test
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - "*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Cross-target checks (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check Rust libraries
+        run: cargo check --locked --target ${{ matrix.target }} -p hadoop-native -p hdfs-native -p yarn-native --lib
+
+      - name: Check Hadoop and YARN Rust tests
+        run: cargo check --locked --target ${{ matrix.target }} -p hadoop-native -p yarn-native --tests --features yarn-native/integration-test
+
+      # HDFS test/benchmark targets pull Criterion's native alloca crate
+      # (and the benchmark feature pulls JNI). Check the library's feature
+      # code here, and keep full tests, benchmarks and AWS-LC on native Linux.
+      - name: Check Rust integration and KMS features
+        run: >-
+          cargo check --locked --target ${{ matrix.target }}
+          -p hdfs-native -p yarn-native --lib
+          --features hdfs-native/integration-test,hdfs-native/kms-rustls-no-provider,yarn-native/integration-test
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Check Python bindings
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: "3.11"
+        run: >-
+          cargo check --locked --target ${{ matrix.target }}
+          -p hdfs-native-python -p yarn-native-python --all-targets
+          --no-default-features --features hdfs-native-python/kms-rustls-no-provider

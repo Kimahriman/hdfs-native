@@ -13,12 +13,8 @@ permissions:
 
 jobs:
   check:
-    name: Hadoop Rust checks (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Hadoop Rust checks (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -28,7 +24,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt -p hadoop-native -- --check
 
       - name: Run Clippy

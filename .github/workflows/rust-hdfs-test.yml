@@ -13,12 +13,8 @@ permissions:
 
 jobs:
   check:
-    name: HDFS Rust checks (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: HDFS Rust checks (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -28,7 +24,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: cargo fmt -p hdfs-native -- --check
 
       - name: Run Clippy with integration tests, benchmarks, and KMS
