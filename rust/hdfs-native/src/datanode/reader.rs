@@ -11,7 +11,7 @@ use futures::{
 use log::{debug, warn};
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver},
     task::JoinHandle,
 };
 
@@ -168,6 +168,28 @@ async fn connect_and_send(
     Ok((conn, response))
 }
 
+struct PacketListener {
+    task: JoinHandle<Result<DatanodeConnection>>,
+    receiver: Receiver<Result<(PacketHeaderProto, Bytes)>>,
+}
+
+impl PacketListener {
+    async fn recv(&mut self) -> Result<(PacketHeaderProto, Bytes)> {
+        #[cfg(feature = "integration-test")]
+        if crate::test::DATANODE_READ_FAULT_INJECTOR
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(HdfsError::IOError(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+
+        self.receiver.recv().await.ok_or_else(|| {
+            HdfsError::DataTransferError("Not enough data returned from DataNode".to_string())
+        })?
+    }
+}
+
 struct ReplicatedBlockStream {
     protocol: Arc<NamenodeProtocol>,
     datanode_connections: Arc<DatanodeConnectionCache>,
@@ -180,9 +202,7 @@ struct ReplicatedBlockStream {
     // computed a single time rather than per packet.
     cipher: Option<FileCipher>,
 
-    listener: Option<JoinHandle<Result<DatanodeConnection>>>,
-    sender: Sender<Result<(PacketHeaderProto, Bytes)>>,
-    receiver: Receiver<Result<(PacketHeaderProto, Bytes)>>,
+    listener: Option<PacketListener>,
     next_replica: usize,
     dead_nodes: Arc<DeadNodes>,
 }
@@ -200,8 +220,6 @@ impl ReplicatedBlockStream {
         crypto: Option<Arc<FileCryptoCodec>>,
         dead_nodes: Arc<DeadNodes>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(READ_PACKET_BUFFER_LEN);
-
         Self {
             protocol,
             datanode_connections,
@@ -212,8 +230,6 @@ impl ReplicatedBlockStream {
             handle,
             cipher: crypto.as_ref().map(|c| c.make_cipher()),
             listener: None,
-            sender,
-            receiver,
             next_replica: 0,
             dead_nodes,
         }
@@ -268,19 +284,6 @@ impl ReplicatedBlockStream {
         }
     }
 
-    async fn next_packet_from_receiver(&mut self) -> Option<Result<(PacketHeaderProto, Bytes)>> {
-        #[cfg(feature = "integration-test")]
-        if crate::test::DATANODE_READ_FAULT_INJECTOR
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Some(Err(HdfsError::IOError(std::io::Error::from(
-                std::io::ErrorKind::UnexpectedEof,
-            ))));
-        }
-
-        self.receiver.recv().await
-    }
-
     async fn next_packet(&mut self) -> Result<Option<Bytes>> {
         // We've finished this read, just return None
         if self.len == 0 {
@@ -292,22 +295,21 @@ impl ReplicatedBlockStream {
             // transient IO errors. This includes a read timeout
             // after the DataNode has sent data. If this is a new listener, move directly to the
             // next node.
-            let retry_connection = if self.listener.is_none() {
+            let retry_connection = self.listener.is_some();
+            let listener = if let Some(listener) = &mut self.listener {
+                listener
+            } else {
                 let (connection, checksum_info) = self.select_next_datanode().await?;
-                self.listener = Some(Self::start_packet_listener(
+                self.listener.insert(Self::start_packet_listener(
                     connection,
                     checksum_info,
-                    self.sender.clone(),
                     &self.handle,
-                ));
-                false
-            } else {
-                true
+                ))
             };
 
-            match self.next_packet_from_receiver().await {
-                Some(Ok(data)) => break data,
-                Some(Err(e)) => {
+            match listener.recv().await {
+                Ok(data) => break data,
+                Err(e) => {
                     // Some error communicating with datanode, log a warning and then retry on a different Datanode
                     warn!("Error occurred while reading from DataNode: {:?}", e);
                     if retry_connection && matches!(e, HdfsError::IOError(_)) {
@@ -318,13 +320,6 @@ impl ReplicatedBlockStream {
                             .add(&self.block.locs[self.next_replica - 1].id);
                     }
                     self.listener = None;
-                }
-                None => {
-                    // This means there's a disconnect between the data we are getting back and what we asked for,
-                    // so just raise an error
-                    return Err(HdfsError::DataTransferError(
-                        "Not enough data returned from DataNode".to_string(),
-                    ));
                 }
             }
         };
@@ -360,7 +355,7 @@ impl ReplicatedBlockStream {
         let Some(listener) = self.listener.take() else {
             return;
         };
-        match listener.await.unwrap() {
+        match listener.task.await.unwrap() {
             Ok(conn) => self.datanode_connections.release(conn, &self.handle),
             Err(e) => {
                 warn!(
@@ -383,10 +378,12 @@ impl ReplicatedBlockStream {
     fn start_packet_listener(
         mut connection: DatanodeConnection,
         checksum_info: Option<ReadOpChecksumInfoProto>,
-        sender: Sender<Result<(PacketHeaderProto, Bytes)>>,
         handle: &Handle,
-    ) -> JoinHandle<Result<DatanodeConnection>> {
-        handle.spawn(async move {
+    ) -> PacketListener {
+        // Only this replica's listener owns a sender. If it stops before the requested
+        // range is complete, the reader observes a closed channel and retries the rest.
+        let (sender, receiver) = mpsc::channel(READ_PACKET_BUFFER_LEN);
+        let task = handle.spawn(async move {
             loop {
                 let next_packet = Self::get_next_packet(&mut connection, checksum_info).await;
                 if next_packet.as_ref().is_ok_and(|(_, data)| data.is_empty()) {
@@ -410,7 +407,8 @@ impl ReplicatedBlockStream {
                 }
             }
             Ok(connection)
-        })
+        });
+        PacketListener { task, receiver }
     }
 
     fn into_stream(self) -> impl Stream<Item = Result<Bytes>> {
@@ -888,6 +886,43 @@ mod test {
         assert_eq!(first, b"abcdefghijkl");
         assert_eq!(second, b"abcdefghijkl");
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn early_terminal_packet_retries_remaining_bytes_on_next_replica() {
+        let config = Arc::new(socket_timeout_config(200));
+        let short = fake_datanode(
+            vec![encode_packet(b"abcd", 0), encode_packet(b"", 4)],
+            Duration::ZERO,
+        )
+        .await;
+        let healthy = fake_datanode(
+            vec![encode_packet(b"efghijkl", 4), encode_packet(b"", 12)],
+            Duration::ZERO,
+        )
+        .await;
+        let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
+        let protocol = namenode_protocol(&url, &config);
+
+        let data = read_block(&protocol, located_block(vec![short, healthy]), &config)
+            .await
+            .unwrap();
+
+        assert_eq!(data, b"abcdefghijkl");
+    }
+
+    #[tokio::test]
+    async fn early_terminal_packet_without_another_replica_returns_error() {
+        let config = Arc::new(socket_timeout_config(200));
+        let short = fake_datanode(vec![encode_packet(b"", 0)], Duration::ZERO).await;
+        let (url, _) = fake_namenode(hdfs::LocatedBlocksProto::default()).await;
+        let protocol = namenode_protocol(&url, &config);
+
+        let err = read_block(&protocol, located_block(vec![short]), &config)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, crate::HdfsError::DataTransferError(_)));
     }
 
     #[tokio::test]
